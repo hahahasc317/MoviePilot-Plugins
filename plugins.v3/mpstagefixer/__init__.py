@@ -34,7 +34,7 @@ class MPStageFixer(_PluginBase):
         "定时全量扫描并核验整理待复核任务。可选隔离已核实重复的单集 NFO、JPG 和 PNG，支持手动恢复。"
     )
     plugin_icon = ""
-    plugin_version = "1.3.0"
+    plugin_version = "1.4.0"
     plugin_author = "hahahasc317"
     plugin_config_prefix = "mpstagefixer_"
     plugin_order = 15
@@ -44,6 +44,7 @@ class MPStageFixer(_PluginBase):
     _quick_check = True
     _notify = True
     _orphan_clean = True
+    _link_review = False
     _sweep_cron = DEFAULT_CRON
     _max_dirs = 3000
     _review_enabled = True
@@ -105,6 +106,7 @@ class MPStageFixer(_PluginBase):
         self._quick_check = bool(config.get("quick_check", True))
         self._notify = bool(config.get("notify", True))
         self._orphan_clean = bool(config.get("orphan_clean", True))
+        self._link_review = config.get("link_review") is True
         cron_text = str(config.get("sweep_cron") or "").strip()
         self._sweep_cron = cron_text or DEFAULT_CRON
         try:
@@ -201,6 +203,19 @@ class MPStageFixer(_PluginBase):
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 6},
+                                "content": [{
+                                    "component": "VSwitch",
+                                    "props": {
+                                        "model": "link_review",
+                                        "label": "全量扫描时复核 115 播放链接",
+                                        "hint": "复用网盘目录，按文件编号对照 STRM。仅验证已稳定一天的少量差异，报告失效链接，不自动改写。",
+                                        "persistentHint": True,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
                                 "content": [
                                     {
                                         "component": "VSwitch",
@@ -281,6 +296,7 @@ class MPStageFixer(_PluginBase):
             "quick_check": True,
             "notify": True,
             "orphan_clean": True,
+            "link_review": False,
             "sweep_cron": DEFAULT_CRON,
             "max_dirs": 3000,
             "review_enabled": True,
@@ -334,6 +350,8 @@ class MPStageFixer(_PluginBase):
         sidecars = self._sidecar_summary(report)
         if sidecars:
             lines.append(sidecars)
+        if report.get("link_summary"):
+            lines.append(report["link_summary"])
         details = report.get("details") or []
         content = [
             {
@@ -606,7 +624,19 @@ class MPStageFixer(_PluginBase):
             }
             client = stagefix.make_client()
             root_cid = stagefix.library_root_cid(client)
-            findings, visited, aborted = stagefix.walk(client, root_cid, self._max_dirs)
+            reviewer = None
+            if self._link_review:
+                from . import linkreview
+                try:
+                    root = stagefix.ORPHAN_MEDIA_ROOT
+                    address = linkreview.configured_address(stagefix.USER_DB, root)
+                    if address:
+                        reviewer = linkreview.Reviewer(root, address, client.to_id)
+                except Exception as err:
+                    logger.warning(f"MPStageFixer：无法初始化链接复核（{type(err).__name__}）")
+            findings, visited, aborted = stagefix.walk(
+                client, root_cid, self._max_dirs, observer=reviewer.observe if reviewer else None
+            )
             report["visited"] = visited
             report["findings"] = len(findings)
             report["aborted"] = aborted or ""
@@ -624,6 +654,17 @@ class MPStageFixer(_PluginBase):
                     logger.info(f"MPStageFixer：已重建 {detail}")
                 else:
                     logger.warning(f"MPStageFixer：[{result}] {detail}")
+            if self._link_review:
+                result = {"incomplete": True}
+                if reviewer and not report.get("aborted") and not findings:
+                    try:
+                        result = reviewer.finish()
+                    except Exception as err:
+                        logger.warning(f"MPStageFixer：链接复核未完成（{type(err).__name__}）")
+                report["links"] = result
+                report["link_summary"] = linkreview.summary(result)
+                report["details"].extend(f"115 链接失效 · {s}" for s in result.get("samples", []))
+                logger.info(f"MPStageFixer：{report['link_summary']}")
             if self._orphan_clean:
                 quarantined, o_guard, o_braked = stagefix.clean_orphan_sidecars(apply=True)
                 report["orphan_quarantined"] = quarantined
@@ -686,7 +727,6 @@ class MPStageFixer(_PluginBase):
 
     def _save_and_notify(self, report: Dict[str, Any], always: bool = True) -> None:
         """保存最近报告，并按需推送修复结果通知。"""
-        old = self.get_data(REPORT_KEY) or {}
         if report.get("source") == "quick" and report.get("findings", 0) == 0:
             # 定向复查无残留时不覆盖全量扫描报告
             return
@@ -700,6 +740,9 @@ class MPStageFixer(_PluginBase):
             + report.get("manual", 0)
             + report.get("orphan_quarantined", 0)
         )
+        review = report.get("links") or {}
+        if review.get("confirmed") or review.get("held") or review.get("incomplete"):
+            interesting += 1
         if report.get("orphan_braked") or report.get("aborted"):
             interesting += 1
         if not always and interesting <= 0:
@@ -716,6 +759,8 @@ class MPStageFixer(_PluginBase):
         sidecars = self._sidecar_summary(report)
         if sidecars:
             lines.append(sidecars)
+        if report.get("link_summary"):
+            lines.append(report["link_summary"])
         if details:
             lines.extend(details[:5])
         self.post_message(mtype=None, title="MP暂存残留修复", text="\n".join(lines))

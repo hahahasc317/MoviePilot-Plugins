@@ -1,5 +1,6 @@
 """码率优选：媒体库相关：库内播种、低码巡检、降级恢复与洗版毕业。"""
 
+from collections import Counter
 from contextvars import ContextVar
 from copy import deepcopy
 import hashlib
@@ -25,6 +26,7 @@ from app.schemas.event import ResourceDownloadEventData
 from app.schemas.media import resolve_media_identity
 from app.schemas.types import MediaType
 
+from .catalog import ShowIndex, episode_range, show_id, catalog_id
 from .constants import *  # noqa: F401,F403  pylint: disable=wildcard-import,unused-wildcard-import
 
 
@@ -73,7 +75,20 @@ class LibraryMixin:
             logger.info("码率优选：已有库内播种在运行，本次跳过")
             return {"success": False, "seeded": 0, "message": "播种进行中"}
         try:
+            self._present_cache = {}
+            self._show_catalog = None
             self._safe_repair_missing_records()
+            if self._enabled and self._wash_enabled and self._recover_failed_episodes:
+                try:
+                    from .recovery import recover
+                    corrected = recover(self)
+                    if corrected:
+                        self._present_cache = {}
+                        if self._notify:
+                            self.post_message(mtype=None, title="码率优选 · 恢复上传失败的缺集",
+                                              text="\n".join(corrected) + "\n已交回原订阅继续追更。")
+                except Exception as err:
+                    logger.warning(f"码率优选：上传失败复核未完成（{type(err).__name__}）")
             return self.seed_baselines_from_library()
         except Exception as err:
             logger.error(f"码率优选：库内基线播种失败：{err}")
@@ -145,7 +160,10 @@ class LibraryMixin:
             with SessionFactory() as session:
                 oper = SubscribeOper(session)
                 current = oper.get(sid)
-                if current is None:
+                if (current is None or catalog_id(current) != catalog_id(subscribe)
+                        or any(getattr(current, k, None) != getattr(subscribe, k, None)
+                               for k in ("media_source", "media_id", "year", "name", "season", "type",
+                                         "best_version", "best_version_full", "episode_group"))):
                     continue
                 missing = self._plan_repair(current, present)
                 if not missing:
@@ -197,7 +215,7 @@ class LibraryMixin:
         return re.sub(r"\s+", "", base)
 
     def _match_subscribe_id(
-        self, dir_name: str, season_num: int, subscriptions: List[Any]
+        self, dir_name: str, season_num: int, subscriptions: List[Any], identity: Optional[str] = None
     ) -> Optional[Any]:
         """
         按目录名、年份与季号匹配在订订阅，返回订阅对象或 None。
@@ -205,6 +223,16 @@ class LibraryMixin:
         优先剧名完全相等；目录名带年份时要求订阅年份一致。只有唯一一个
         包含关系候选时才接受模糊匹配，避免短剧名误触发其他订阅。
         """
+        if identity == "":
+            return None
+        subscriptions = [sub for sub in subscriptions if catalog_id(sub) != ""]
+        if identity:
+            matches = [sub for sub in subscriptions if catalog_id(sub) == identity
+                       and str(getattr(sub, "season", None) or 1) == str(season_num)]
+            if matches:
+                return matches[0] if len(matches) == 1 else None
+            # 有明确 TMDB 编号冲突的候选不得靠同名命中。其他来源仍按原名称规则。
+            subscriptions = [sub for sub in subscriptions if not catalog_id(sub)]
         normalized = self._parse_show_dir_name(dir_name)
         if not normalized:
             return None
@@ -229,7 +257,7 @@ class LibraryMixin:
             elif name in normalized or normalized in name:
                 fuzzy.append(subscribe)
         if exact:
-            return exact[0]
+            return exact[0] if len(exact) == 1 else None
         if len(fuzzy) == 1:
             return fuzzy[0]
         return None
@@ -245,6 +273,7 @@ class LibraryMixin:
         root = Path(self._library_root)
         if not root.is_dir():
             return result
+        identities = {}
         stale_skipped = 0
         for info_path in root.rglob("*-mediainfo.json"):
             try:
@@ -275,16 +304,37 @@ class LibraryMixin:
             show_dir = season_dir.parent
             season_match = re.search(r"[Ss]eason\s*(\d+)", season_dir.name)
             season_num = int(season_match.group(1)) if season_match else 1
+            if show_dir not in identities:
+                identities[show_dir] = show_id(show_dir)
+            identity = identities[show_dir]
             episode_number = self._episode_from_filename(info_path.name)
+            if episode_number and not episode_range(info_path.name, season_num):
+                continue
             entry = result.setdefault(
-                str(season_dir),
-                {"label": show_dir.name, "season": season_num, "eps": {}, "unknown": []},
+                f"tmdb:{identity}:{season_num}" if identity else str(season_dir),
+                {"label": show_dir.name, "season": season_num, "identity": identity, "eps": {}, "unknown": []},
             )
             rate = round(bitrate, 1)
             if episode_number:
                 entry["eps"].setdefault(episode_number, []).append(rate)
             else:
                 entry["unknown"].append((info_path.stem[:20], rate))
+        # 同集分布在不同别名目录时，一份低码旧版不能代表整集质量。
+        if any(group["identity"] for group in result.values()):
+            index = self._show_index(root)
+            for key, group in list(result.items()):
+                if not group["identity"]:
+                    continue
+                season = group["season"]
+                paths = [p for show in index.aliases.get(group["identity"], ())
+                         for p in self._find_season_dirs(show, season)]
+                if not paths:
+                    del result[key]
+                    continue
+                for ep in self._ambiguous_episodes(paths, season):
+                    group["eps"].pop(ep, None)
+                if not group["eps"] and not group["unknown"]:
+                    del result[key]
         self._last_scan_stale = stale_skipped
         if stale_skipped:
             logger.info(
@@ -648,7 +698,7 @@ class LibraryMixin:
         for group in low_groups.values():
             season_num = group.get("season", 1)
             summary = self._low_bitrate_group_summary(group)
-            subscribe = self._match_subscribe_id(group["label"], season_num, all_tv)
+            subscribe = self._match_subscribe_id(group["label"], season_num, all_tv, group.get("identity"))
             if subscribe is None:
                 unmatched_rows.append(f"· {summary}")
                 continue
@@ -842,11 +892,8 @@ class LibraryMixin:
         else:
             live, snapshot = scan
             before = snapshot.setdefault(key, {})
-        show_dir = self._find_show_dir(root, name, year)
-        if show_dir is None:
-            return -1, -1
-        season_dir = self._find_season_dir(show_dir, season)
-        if season_dir is None:
+        folders = self._season_dirs(root, subscribe, name, year, season)
+        if not folders:
             return -1, -1
         episode_map = before.setdefault("episodes", {})
         floor_map = before.setdefault("ep_floors", {})
@@ -854,10 +901,7 @@ class LibraryMixin:
         seeded = 0
         corrected = 0
         verified_fixed = 0
-        for info_path in self._active_sidecars(season_dir):
-            episode_number = self._episode_from_filename(info_path.name)
-            if not episode_number:
-                continue
+        for episode_number, info_path in self._season_sidecars(folders, season):
             ep_key = str(episode_number)
             sidecar = self._mediainfo_bitrate_mbps(info_path)
             if sidecar is None:
@@ -919,32 +963,76 @@ class LibraryMixin:
         if verified_fixed:
             logger.info(
                 f"码率优选：库内播种 {key} 按 strm 实际文件核实修正 {verified_fixed} 集基线"
-                f"（{show_dir.name}）"
+                f"（{name}）"
             )
             corrected += verified_fixed
         if corrected:
             logger.warning(
                 f"码率优选：库内播种 {key} 校正 {corrected} 集基线为实测值"
-                f"（{show_dir.name}），原值与库内实测倍差超过 "
+                f"（{name}），原值与库内实测倍差超过 "
                 f"{WASH_BASELINE_MAX_DIVERGENCE:g} 倍"
             )
         if seeded:
             logger.info(
-                f"码率优选：库内播种 {key} 补种 {seeded} 集实测基线（{show_dir.name}）"
+                f"码率优选：库内播种 {key} 补种 {seeded} 集实测基线（{name}）"
             )
         return seeded, corrected
 
+    def _show_index(self, root: Path, refresh: bool = False) -> ShowIndex:
+        """同一轮播种共享目录索引，入库事件或目录切换后重新读取。"""
+        now = time.monotonic()
+        cached = getattr(self, "_show_catalog", None)
+        if cached and not refresh and cached[0] == root and 0 <= now - cached[1] < 60:
+            return cached[2]
+        index = ShowIndex(self._iter_show_dirs(root, depth=3))
+        self._show_catalog = (root, now, index)
+        return index
+
     def _find_show_dir(self, root: Path, name: str, year: Any) -> Optional[Path]:
-        """在媒体库根目录有限深度内按「剧名 (年份)」匹配剧集目录。"""
-        if not name:
-            return None
-        year_token = f"({year})" if year not in (None, "") else None
-        for show_dir in self._iter_show_dirs(root, depth=3):
-            if year_token and year_token not in show_dir.name:
-                continue
-            if name in show_dir.name:
-                return show_dir
-        return None
+        return self._show_index(root).named(name, year)
+
+    def _season_dirs(self, root: Path, media: Any, name: str, year: Any, season: int) -> List[Path]:
+        index = self._show_index(root)
+        identity = catalog_id(media)
+        if identity == "":
+            return []
+        dirs = index.aliases.get(identity, ()) if identity else ()
+        if not dirs:
+            fallback = self._find_show_dir(root, name, year)
+            if not fallback:
+                return []
+            stored = index.ids.get(fallback)
+            if stored == "" or (stored and identity and stored != identity):
+                return []
+            dirs = (fallback,)
+        return [folder for show in dirs for folder in self._find_season_dirs(show, season)]
+
+    @staticmethod
+    def _ambiguous_episodes(folders: List[Path], season: int) -> Set[int]:
+        """别名目录存在重复集时，即使其中一份缺少边车也不拿另一份作全局判断。"""
+        counts = Counter()
+        if len(folders) > 1:
+            for folder in folders:
+                episodes = set()
+                for item in folder.iterdir():
+                    if (item.name.lower().endswith(LIBRARY_EPISODE_EXTS + VIDEO_EXTS)
+                            and not item.is_symlink() and item.is_file()):
+                        episodes.update(episode_range(item.name, season))
+                counts.update(episodes)
+        return {e for e, n in counts.items() if n > 1}
+
+    def _season_sidecars(self, folders: List[Path], season: int):
+        """别名目录中同一集有多份时，各版本都不参与码率校正或时长估算。"""
+        ambiguous = self._ambiguous_episodes(folders, season)
+        by_episode: Dict[int, List[Path]] = {}
+        for folder in folders:
+            for info in self._active_sidecars(folder):
+                coverage = episode_range(info.name, season)
+                if len(coverage) == 1 and coverage.start not in ambiguous:
+                    by_episode.setdefault(coverage.start, []).append(info)
+        for episode, items in by_episode.items():
+            if len(items) == 1:
+                yield episode, items[0]
 
     @staticmethod
     def _iter_show_dirs(root: Path, depth: int = 3):
@@ -954,7 +1042,7 @@ class LibraryMixin:
             next_level: List[Path] = []
             for directory in current:
                 try:
-                    children = [child for child in directory.iterdir() if child.is_dir()]
+                    children = [child for child in directory.iterdir() if not child.is_symlink() and child.is_dir()]
                 except OSError:
                     continue
                 for child in children:
@@ -973,40 +1061,34 @@ class LibraryMixin:
         name = str(getattr(subscribe, "name", "") or "")
         year = getattr(subscribe, "year", None)
         season = int(getattr(subscribe, "season", None) or 1)
-        cache_key = f"{name}|{year}|{season}"
+        cache_key = (self._library_root, catalog_id(subscribe), name, str(year or ""), season)
         cached = self._present_cache.get(cache_key)
         if cached is not None and time.time() - cached[0] < LIBRARY_PRESENT_TTL_SECONDS:
             return cached[1]
         result: Optional[Set[int]] = None
         try:
             root = Path(self._library_root)
-            show_dir = self._find_show_dir(root, name, year) if root.is_dir() else None
-            season_dir = self._find_season_dir(show_dir, season) if show_dir else None
-            if season_dir is not None:
+            folders = self._season_dirs(root, subscribe, name, year, season) if root.is_dir() else []
+            if folders:
                 result = set()
-                for child in season_dir.iterdir():
-                    if not child.name.lower().endswith(LIBRARY_EPISODE_EXTS):
-                        continue
-                    matched = re.search(r"S\d+E(\d+)(?:-?E(\d+))?", child.name, re.IGNORECASE)
-                    if matched:
-                        start = int(matched.group(1))
-                        end = int(matched.group(2) or start)
-                        result.update(range(start, end + 1))
+                for directory in folders:
+                    for child in directory.iterdir():
+                        if not child.name.lower().endswith(LIBRARY_EPISODE_EXTS + VIDEO_EXTS):
+                            continue
+                        attr = child.lstat()
+                        if stat.S_ISREG(attr.st_mode) and attr.st_size:
+                            result.update(episode_range(child.name, season))
         except OSError:
             result = None
         self._present_cache[cache_key] = (time.time(), result)
         return result
 
     @staticmethod
-    def _find_season_dir(show_dir: Path, season: int) -> Optional[Path]:
-        """在剧集目录内定位指定季的目录，兼容 Season 1 与 Season 01。"""
-        for child in show_dir.iterdir():
-            if not child.is_dir() or not child.name.lower().startswith("season"):
-                continue
-            parts = child.name.split()
-            if parts and parts[-1].isdigit() and int(parts[-1]) == int(season):
-                return child
-        return None
+    def _find_season_dirs(show_dir: Path, season: int) -> List[Path]:
+        """同一季的两种目录名可能共存，不依赖文件系统遍历顺序。"""
+        return sorted(child for child in show_dir.iterdir()
+                      if re.fullmatch(rf"Season\s*0*{int(season)}", child.name, re.I)
+                      and not child.is_symlink() and child.is_dir())
 
     @staticmethod
     def _episode_from_filename(filename: str) -> Optional[int]:

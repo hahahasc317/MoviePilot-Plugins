@@ -119,6 +119,8 @@ def list_dir(client: P115Client, cid: int) -> List[dict]:
     超过 1000 项的目录也能完整列出，避免漏扫残留或误判同名正式对象不存在。
     """
     items: List[dict] = []
+    total = None
+    seen = set()
     offset = 0
     while True:
         try:
@@ -127,28 +129,47 @@ def list_dir(client: P115Client, cid: int) -> List[dict]:
             )
         except Exception as err:
             if _is_rate_limited(str(err)):
-                raise StageRateLimited(str(err)) from err
-            raise RuntimeError(f"列目录失败: {err}") from err
+                raise StageRateLimited("115 限流") from err
+            raise RuntimeError(f"列目录失败（{type(err).__name__}）") from err
         time.sleep(0.4)  # webapi 限速保护
         if isinstance(resp, dict) and resp.get("state") is False:
-            message = json.dumps(resp, ensure_ascii=False)[:200]
-            if _is_rate_limited(message):
-                raise StageRateLimited(message)
-            raise RuntimeError(f"列目录失败: {message}")
-        data = resp.get("data") or []
+            if _is_rate_limited(json.dumps(resp, ensure_ascii=False)):
+                raise StageRateLimited("115 限流")
+            raise RuntimeError("115 拒绝列出该目录")
+        if not isinstance(resp, dict):
+            raise RuntimeError("115 目录响应异常")
+        data = resp.get("data")
+        try:
+            count = int(resp["count"])
+            valid = (int(resp.get("cid", cid)) == int(cid) and int(resp.get("offset", offset)) == offset
+                     and isinstance(data, list) and resp.get("state") is True)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise RuntimeError("115 目录分页缺少必要字段") from exc
+        if total is None:
+            total = count
+        if (not valid or count != total or offset + len(data) > total or (not data and offset < total)):
+            raise RuntimeError("115 目录分页不完整或目录正在变更")
+        for item in data:
+            try:
+                is_file = item.get("fid") is not None
+                marker = (is_file, int(item["fid"] if is_file else item["cid"]))
+                parent = int(item.get("cid" if is_file else "pid", cid))
+            except (KeyError, AttributeError, ValueError, TypeError, OverflowError) as exc:
+                raise RuntimeError("115 目录项缺少编号") from exc
+            if parent != int(cid):
+                raise RuntimeError("115 目录项与请求的父目录不符")
+            if marker in seen:
+                raise RuntimeError("115 分页重复，停止处理该目录")
+            seen.add(marker)
         items.extend(data)
         offset += len(data)
-        try:
-            total = int(resp.get("count") or 0)
-        except (TypeError, ValueError):
-            total = 0
-        if not data or len(data) < LIST_PAGE_SIZE or offset >= total:
+        if offset == total:
             break
     return items
 
 
 def walk(client: P115Client, root_cid: int,
-         max_dirs: int = 3000) -> Tuple[List[dict], int, Optional[str]]:
+         max_dirs: int = 3000, observer=None) -> Tuple[List[dict], int, Optional[str]]:
     """广度优先遍历媒体库。
 
     :return: (残留清单, 已扫描目录数, 中止原因)；被限流或连续失败时中止本轮，原因非空
@@ -156,9 +177,14 @@ def walk(client: P115Client, root_cid: int,
     queue: List[Tuple[str, int]] = [("/", root_cid)]
     findings: List[dict] = []
     visited = 0
-    failures = 0
+    failures = skipped = 0
+    seen_dirs = set()
     while queue and visited < max_dirs:
         path, cid = queue.pop(0)
+        if cid in seen_dirs:
+            skipped += 1
+            continue
+        seen_dirs.add(cid)
         visited += 1
         try:
             items = list_dir(client, cid)
@@ -167,12 +193,20 @@ def walk(client: P115Client, root_cid: int,
             return findings, visited, "115 限流"
         except Exception as err:
             failures += 1
+            skipped += 1
             logger.warning(f"MPStageFixer：列目录失败 {path}: {err}")
             if failures >= MAX_CONSECUTIVE_FAILURES:
                 return findings, visited, f"连续 {failures} 次列目录失败：{err}"
             time.sleep(3)
             continue
         failures = 0
+        if observer is not None:
+            try:
+                observer(path, cid, items)
+            except Exception as err:
+                logger.warning(f"MPStageFixer：链接复核未完成（{type(err).__name__}）")
+                observer = None
+                skipped += 1
         for item in items:
             name = item.get("n") or ""
             if item.get("fid") is None:  # 目录
@@ -180,6 +214,10 @@ def walk(client: P115Client, root_cid: int,
                 continue
             if "mp-stage" in name or "**" in name:
                 findings.append(_finding_from_item(f"{path}/{name}", cid, item))
+    if queue:
+        return findings, visited, "达到扫描目录上限"
+    if skipped:
+        return findings, visited, f"{skipped} 个目录未能完整核对"
     return findings, visited, None
 
 

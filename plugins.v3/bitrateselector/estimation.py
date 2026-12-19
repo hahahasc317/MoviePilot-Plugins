@@ -21,6 +21,7 @@ from app.schemas.event import ResourceDownloadEventData
 from app.schemas.media import resolve_media_identity
 from app.schemas.types import MediaType
 
+from .catalog import catalog_id
 from .constants import *  # noqa: F401,F403  pylint: disable=wildcard-import,unused-wildcard-import
 
 
@@ -144,23 +145,18 @@ class EstimationMixin:
             self._libdur_cache = cache
         title = str(getattr(media, "title", "") or "")
         year = getattr(media, "year", None)
-        cache_key = (title, str(year or ""), int(season))
+        cache_key = (self._library_root, catalog_id(media), title, str(year or ""), int(season))
         cached = cache.get(cache_key)
         if cached and self._duration_cache_valid(cached):
             return cached[1]
         minutes: Dict[int, int] = {}
         try:
             root = Path(self._library_root)
-            show_dir = self._find_show_dir(root, title, year) if title else None
-            season_dir = self._find_season_dir(show_dir, season) if show_dir else None
-            if season_dir is not None:
-                for info_path in self._active_sidecars(season_dir):
-                    episode = self._episode_from_filename(info_path.name)
-                    if not episode:
-                        continue
-                    episode_minutes = self._mediainfo_runtime_minutes(info_path)
-                    if episode_minutes and episode_minutes > 0:
-                        minutes[episode] = int(episode_minutes)
+            folders = self._season_dirs(root, media, title, year, season)
+            for episode, info_path in self._season_sidecars(folders, season):
+                episode_minutes = self._mediainfo_runtime_minutes(info_path)
+                if episode_minutes and episode_minutes > 0:
+                    minutes[episode] = int(episode_minutes)
         except Exception as err:
             logger.warning(f"码率优选：读取库内单集时长失败：{err}")
             minutes = {}
@@ -174,11 +170,12 @@ class EstimationMixin:
         entries = list(season_dir.iterdir())
         owners = {
             path.stem for path in entries
-            if path.suffix.lower() in LIBRARY_EPISODE_EXTS + VIDEO_EXTS and path.is_file()
+            if path.suffix.lower() in LIBRARY_EPISODE_EXTS + VIDEO_EXTS and not path.is_symlink() and path.is_file()
         }
         return sorted(
             path for path in entries
             if path.name.endswith(suffix) and path.name[:-len(suffix)] in owners
+            and not path.is_symlink() and path.is_file()
         )
 
     @staticmethod

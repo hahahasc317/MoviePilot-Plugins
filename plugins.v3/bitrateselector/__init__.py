@@ -53,7 +53,7 @@ class BitrateSelector(
         "并支持每天定时巡检媒体库低码集、自动触发订阅搜索洗版。"
     )
     plugin_icon = ""
-    plugin_version = "1.8.3"
+    plugin_version = "1.9.0"
     plugin_label = "下载管理"
     plugin_author = "hahahasc317"
     plugin_config_prefix = "bitrateselector_"
@@ -72,6 +72,7 @@ class BitrateSelector(
     _inspect_days = 30
     _min_seeders = DEFAULT_MIN_SEEDERS
     _cleanup_enabled = True
+    _recover_failed_episodes = False
     _baselines: Dict[str, Dict[str, Any]] = {}
     # 基线读改写锁：下载事件、播种线程、定时任务会并发修改 _baselines
     _baseline_lock = threading.RLock()
@@ -83,8 +84,8 @@ class BitrateSelector(
     _seed_verify_budget = 0
     # 最近一次巡检中「边车低码但实际文件已是高码」被忽略的条目数
     _last_scan_stale = 0
-    # 媒体库实际存在集号缓存：{剧名|年份|季: (时间, 集号集合或 None)}
-    _present_cache: Dict[str, Tuple[float, Optional[Set[int]]]] = {}
+    # 按根目录、TMDB 编号、剧名、年份和季号区分缓存。
+    _present_cache: Dict[tuple, Tuple[float, Optional[Set[int]]]] = {}
     # 本轮剩余的过期边车改名额度与已改名列表
     _retire_budget = 0
     _retired_sidecars: List[str] = []
@@ -158,6 +159,7 @@ class BitrateSelector(
             self._veto_min_mbps = 8.0
         self._notify = bool(config.get("notify"))
         self._wash_enabled = bool(config.get("wash_enabled"))
+        self._recover_failed_episodes = config.get("recover_failed_episodes") is True
         self._library_root = (
             str(config.get("library_root") or DEFAULT_LIBRARY_ROOT).rstrip("/")
             or DEFAULT_LIBRARY_ROOT
@@ -432,6 +434,19 @@ class BitrateSelector(
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 4},
+                                "content": [{
+                                    "component": "VSwitch",
+                                    "props": {
+                                        "model": "recover_failed_episodes",
+                                        "label": "恢复首次上传失败的缺集",
+                                        "hint": "仅适用于 SQLite 和 115 网盘 Plus。上传多次失败超过一天，下载任务、源文件和两端媒体库均无该集时，恢复为缺集。沿用原订阅的搜索周期。",
+                                        "persistent-hint": True,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
                                 "content": [
                                     {
                                         "component": "VSwitch",
@@ -496,6 +511,7 @@ class BitrateSelector(
             "inspect_days": 30,
             "min_seeders": DEFAULT_MIN_SEEDERS,
             "cleanup_enabled": True,
+            "recover_failed_episodes": False,
         }
         return form, defaults
 
@@ -549,6 +565,7 @@ class BitrateSelector(
         self._runtime_cache = {}
         self._libdur_cache = {}
         self._present_cache = {}
+        self._show_catalog = None
         self._tmdb_chain = None
 
     def get_service(self) -> List[Dict[str, Any]]:
@@ -673,6 +690,9 @@ class BitrateSelector(
         """整理入库后按实际文件大小记录该集码率基线（覆盖下载前的估算值）。"""
         if not (self._enabled and self._wash_enabled):
             return
+        self._show_catalog = None
+        self._present_cache = {}
+        self._libdur_cache = {}
         # V3 的整理完成事件经持久化投递，event_data 是字典而不是对象，统一转成可按属性读取
         data = self._as_attr_obj(getattr(event, "event_data", None))
         try:

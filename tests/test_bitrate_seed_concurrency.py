@@ -22,7 +22,7 @@ class SeedConcurrencyTest(unittest.TestCase):
         self.plugin._safe_repair_missing_records = Mock()
         self.plugin._find_show_dir = Mock(return_value=Path("模拟剧集"))
         self.files = [Path("S01E01-mediainfo.json")]
-        self.plugin._find_season_dir = Mock(return_value=Path("模拟剧集/Season 1"))
+        self.plugin._find_season_dirs = Mock(return_value=[Path("模拟剧集/Season 1")])
         self.plugin._active_sidecars = Mock(return_value=self.files)
         self.plugin._mediainfo_bitrate_mbps = Mock(return_value=4.0)
         self.plugin._verified_library_bitrate = Mock(return_value=(12.0, "ok"))
