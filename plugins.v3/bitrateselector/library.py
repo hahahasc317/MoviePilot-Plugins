@@ -967,11 +967,7 @@ class LibraryMixin:
             )
             corrected += verified_fixed
         if corrected:
-            logger.warning(
-                f"码率优选：库内播种 {key} 校正 {corrected} 集基线为实测值"
-                f"（{name}），原值与库内实测倍差超过 "
-                f"{WASH_BASELINE_MAX_DIVERGENCE:g} 倍"
-            )
+            logger.info(f"码率优选 库内播种 {key} 依据库内实测校正 {corrected} 集基线（{name}）")
         if seeded:
             logger.info(
                 f"码率优选：库内播种 {key} 补种 {seeded} 集实测基线（{name}）"

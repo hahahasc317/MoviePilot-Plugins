@@ -22,6 +22,7 @@ from app.schemas.media import resolve_media_identity
 from app.schemas.types import MediaType
 
 from .constants import *  # noqa: F401,F403  pylint: disable=wildcard-import,unused-wildcard-import
+from .samepack import already_imported
 
 
 class WashMixin:
@@ -282,6 +283,16 @@ class WashMixin:
             )
             washable_eps = []
             interested = sorted(set(pending_new))
+        # 已入库的同一份文件没有码率提升。整包均值不能推翻单集实测。
+        repeated = already_imported(
+            subscribe, context, downloaded.intersection(washable_eps), self._library_root
+        )
+        if repeated:
+            washable_eps = [ep for ep in washable_eps if ep not in repeated]
+            interested = sorted(set(washable_eps) | set(pending_new))
+            logger.info(
+                f"码率优选：同一资源已入库，跳过重复洗版 {self._compress_episode_ranges(sorted(repeated))}"
+            )
         self._mark_wash_candidate(context, washable_eps)
         if interested:
             episode_range = (
