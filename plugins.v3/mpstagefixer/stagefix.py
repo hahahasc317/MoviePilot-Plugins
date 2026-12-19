@@ -19,7 +19,10 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import time
+import uuid
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
@@ -31,6 +34,7 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MPStageFixer/1.0"
 USER_DB = "/config/user.db"
 LOG_GLOB = "/config/logs/plugins/p115strmhelper.log*"
 ORPHAN_MEDIA_ROOT = "/media"
+ORPHAN_QUARANTINE_ROOT = "/config/mpstagefixer-quarantine"
 ORPHAN_MIN_AGE = 24 * 3600  # 换版进行中的新鲜边车不足 24 小时不清理
 VIDEO_STEM_EXTS = (".mkv", ".mp4", ".ts", ".iso", ".rmvb", ".avi", ".wmv", ".flv", ".m2ts", ".mov")
 DIR_ASSET_RE = re.compile(
@@ -52,7 +56,14 @@ STAGE_MIN_AGE = 5 * 60
 SIDECAR_SUFFIX_RE = re.compile(
     r"-(thumb|fanart|poster|landscape|banner|clearart|clearlogo|logo|backdrop|disc)$", re.I
 )
-# 孤儿边车单轮删除上限：超过视为异常（strm 临时缺失/挂载抖动），本轮只统计不删除
+# 仅隔离可复核的 MP 单集换版文件，未知命名仍参与原始盘点。
+EPISODE_STEM_RE = re.compile(
+    r"(?P<label>.+ \([0-9]{4}\) - S(?P<season>[0-9]{1,3})E(?P<episode>[0-9]{1,5})"
+    r" - 第 (?P<number>[0-9]{1,5}) 集) - (?:[0-9]{3,4}p|[48]k)"
+    r"(?: (?:DV|DoVi|HDR|HDR10\+?|HDRVivid|Vivid|HLG|SDR|HQ))*", re.I
+)
+SIDECAR_MAX_BYTES = 24 * 1024 * 1024
+# 按本轮严格核验通过的重复文件计数，超过上限整批保留。
 ORPHAN_MAX_DELETE = 50
 
 
@@ -462,7 +473,7 @@ def _sidecar_owner_stems(stem: str) -> Tuple[str, ...]:
 
 def find_orphan_sidecars(root: Optional[str] = None,
                          now: Optional[float] = None) -> Tuple[List[str], int]:
-    """找出可清理的孤儿边车，返回 (候选路径列表, 防护拦截数)。
+    """盘点疑似孤儿边车，返回 (候选路径列表, 防护拦截数)，不代表可直接清理。
 
     判定：边车 stem（含去 -thumb 等后缀形式）不匹配同目录任何 strm/视频文件，
     且排除目录级资源（poster.jpg/season*.jpg 等）、不足 24 小时的新鲜文件。
@@ -502,29 +513,183 @@ def find_orphan_sidecars(root: Optional[str] = None,
     return candidates, guard
 
 
+def _episode_owner(files: List[str], name: str) -> Optional[Tuple[str, str]]:
+    """只接受同目录唯一的同剧同季同集媒体，以及与其严格同名、同用途的边车。"""
+    stem, ext = os.path.splitext(name)
+    if ext.lower() not in (".nfo", ".jpg", ".png"):
+        return None
+    base = SIDECAR_SUFFIX_RE.sub("", stem) if ext.lower() != ".nfo" else stem
+    old = EPISODE_STEM_RE.fullmatch(base)
+    if not old or int(old["episode"]) != int(old["number"]):
+        return None
+    episode = int(old["season"]), int(old["episode"])
+    if 0 in episode:
+        return None
+    owner = None
+    for file in files:
+        if "mp-stage" in file or "**" in file or file.lower().endswith((".tmp", ".part", ".partial")):
+            return None
+        if not (file.lower().endswith((".strm", ".m4v", ".vob", ".m3u8")) or MEDIA_EXT.search(file)):
+            continue
+        live = os.path.splitext(file)[0]
+        match = EPISODE_STEM_RE.fullmatch(live)
+        if not match:  # 合集、拆分等不明命名，无法排除覆盖本集。
+            return None
+        if (int(match["season"]), int(match["episode"])) != episode:
+            continue
+        if owner or match["label"] != old["label"] or live.casefold() == base.casefold():
+            return None
+        peer = live + name[len(base):]
+        if peer not in files:
+            return None
+        owner = file, peer
+    return owner
+
+
+@contextmanager
+def _sidecar_dir(root, relative: str, create: bool = False):
+    """以目录描述符逐级访问，不跟随软链，不允许越过根目录。"""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.dup(root) if isinstance(root, int) else os.open(root, flags)
+    try:
+        for part in relative.split(os.sep):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                raise OSError("边车路径越界")
+            if create:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                    os.fsync(fd)
+                except FileExistsError:
+                    pass
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _file_stamp(info: os.stat_result) -> tuple:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _read_sidecar(fd: int, name: str) -> bytes:
+    """限量读取边车或 STRM，拒绝链接、空文件及读取期间发生变化的文件。"""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as file:
+        info = os.fstat(file.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not 0 < info.st_size <= SIDECAR_MAX_BYTES):
+            raise OSError("文件类型或大小异常")
+        data = file.read(info.st_size)
+        if len(data) != info.st_size or _file_stamp(os.fstat(file.fileno())) != _file_stamp(info):
+            raise OSError("读取期间文件出现变化")
+        return data
+
+
+def _sidecar_snapshot(fd: int, name: str) -> Optional[tuple]:
+    """记录两份边车和现用媒体的身份。三者都须稳定至少 24 小时。"""
+    owner = _episode_owner(os.listdir(fd), name)
+    if not owner:
+        return None
+    media, peer = owner
+    stats = [os.stat(f, dir_fd=fd, follow_symlinks=False) for f in (media, peer, name)]
+    cutoff = time.time() - ORPHAN_MIN_AGE
+    if any(not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or s.st_size <= 0 or s.st_mtime > cutoff
+           for s in stats):
+        return None
+    if stats[2].st_size != stats[1].st_size or stats[2].st_size > SIDECAR_MAX_BYTES:
+        return None
+    return media, peer, tuple(map(_file_stamp, stats))
+
+
+def _duplicate_bytes(fd: int, name: str, snapshot: tuple) -> Optional[bytes]:
+    """复查时逐字节比较，文件名、大小或季集号相同均不能单独作为依据。"""
+    media, peer, _ = snapshot
+    if media.lower().endswith(".strm") and not _read_sidecar(fd, media).strip():
+        return None
+    data = _read_sidecar(fd, name)
+    if not data.strip() or data != _read_sidecar(fd, peer):
+        return None
+    return data if _sidecar_snapshot(fd, name) == snapshot else None
+
+
+@contextmanager
+def _quarantine_batch():
+    """每轮新建独占目录，按 /media 的相对路径保留原文件名。"""
+    base, folder = os.path.split(ORPHAN_QUARANTINE_ROOT)
+    batch = time.strftime("%Y%m%dT%H%M%SZ-", time.gmtime()) + uuid.uuid4().hex[:12]
+    with _sidecar_dir(base, folder, create=True) as root:
+        os.mkdir(batch, 0o700, dir_fd=root)
+        os.fsync(root)
+        with _sidecar_dir(root, batch) as dest:
+            yield batch, dest
+
+
+def _quarantine_one(src: int, dest: int, name: str, snapshot: tuple) -> bool:
+    """跨挂载先独占写入并落盘，回读验证通过后再移出原件。"""
+    data = _duplicate_bytes(src, name, snapshot)
+    if data is None:
+        return False
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    # 不让中断的写入以正式文件名混入可恢复的备份。
+    pending = f".{uuid.uuid4().hex}.partial"
+    with os.fdopen(os.open(pending, flags, 0o600, dir_fd=dest), "wb") as backup:
+        backup.write(data)
+        backup.flush()
+        os.fsync(backup.fileno())
+    if _read_sidecar(dest, pending) != data:
+        return False
+    # 仅在备份目录内部建立链接，目标已存在时绝不覆盖。
+    os.link(pending, name, src_dir_fd=dest, dst_dir_fd=dest, follow_symlinks=False)
+    os.unlink(pending, dir_fd=dest)
+    os.fsync(dest)
+    if _read_sidecar(dest, name) != data or _sidecar_snapshot(src, name) != snapshot:
+        return False
+    os.unlink(name, dir_fd=src)
+    return True
+
+
 def clean_orphan_sidecars(apply: bool = True,
                           max_delete: int = ORPHAN_MAX_DELETE) -> Tuple[int, int, bool]:
-    """清理换代残留的孤儿边车（本地 /media）。
+    """只隔离已核验的同集重复边车，返回 (隔离数, 保护数, 是否整批刹车)。
 
-    候选数超过 max_delete 时判定为异常（strm 大面积缺失），本轮一个都不删。
-    返回 (删除数, 防护拦截数, 是否触发刹车)；apply=False 时仅统计。
+    apply=False 仅报告符合条件的数量。上限只统计严格核验通过的文件。
     """
     candidates, guard = find_orphan_sidecars()
-    if len(candidates) > max_delete:
-        logger.warning(
-            f"MPStageFixer：孤儿边车候选 {len(candidates)} 个，超过单轮上限 {max_delete}，"
-            "疑似 strm 缺失或挂载异常，本轮不删除"
-        )
-        return 0, guard + len(candidates), True
-    deleted = 0
+    verified = []
+    limit = min(max_delete, ORPHAN_MAX_DELETE)
     for path in candidates:
-        if not apply:
-            deleted += 1
-            continue
+        folder, name = os.path.split(os.path.relpath(path, ORPHAN_MEDIA_ROOT))
         try:
-            os.remove(path)
-            deleted += 1
-            logger.info(f"MPStageFixer：孤儿边车已删除: {path}")
-        except OSError:
-            guard += 1
-    return deleted, guard, False
+            with _sidecar_dir(ORPHAN_MEDIA_ROOT, folder) as src:
+                snapshot = _sidecar_snapshot(src, name)
+                if snapshot and _duplicate_bytes(src, name, snapshot) is not None:
+                    verified.append((folder, name, snapshot))
+        except OSError as err:
+            logger.warning(f"MPStageFixer：边车核验失败，保留 {path}：{err}")
+        if len(verified) > limit:
+            logger.warning(f"MPStageFixer：核验通过的重复边车超过 {limit} 个，本轮全部保留")
+            return 0, guard + len(candidates), True
+    guard += len(candidates) - len(verified)
+    if not apply or not verified:
+        return len(verified), guard, False
+    moved = 0
+    try:
+        with _quarantine_batch() as (batch, batch_fd):
+            for folder, name, snapshot in verified:
+                try:
+                    with _sidecar_dir(ORPHAN_MEDIA_ROOT, folder) as src, \
+                            _sidecar_dir(batch_fd, folder, create=True) as dest:
+                        if _quarantine_one(src, dest, name, snapshot):
+                            moved += 1
+                            logger.info(f"MPStageFixer：重复边车已隔离 {batch}/{folder}/{name}")
+                        else:
+                            logger.warning(f"MPStageFixer：复核未通过，保留 {folder}/{name}")
+                except OSError as err:
+                    logger.warning(f"MPStageFixer：隔离失败，保留 {folder}/{name}：{err}")
+    except OSError as err:
+        logger.warning(f"MPStageFixer：隔离目录不可用，本轮保留原件：{err}")
+    return moved, guard + len(verified) - moved, False

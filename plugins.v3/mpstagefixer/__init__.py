@@ -30,12 +30,11 @@ class MPStageFixer(_PluginBase):
 
     plugin_name = "MP暂存残留修复"
     plugin_desc = (
-        "自动检测并修复 115 网盘上的 mp-stage 暂存残留（CD2 带**尾巴 / Plus 丢扩展名变体），"
-        "SHA1 秒传重建恢复 strm 缺集；整理完成约 7 分钟后定向检测，定时全量扫描兜底；"
-        "定时核验 durable 整理待复核任务，仅对目标可证实的步骤自动判定 applied。"
+        "通过 SHA1 秒传修复 115 网盘上的 mp-stage 暂存残留。整理完成约 7 分钟后定向复查，"
+        "定时全量扫描并核验整理待复核任务。可选隔离已核实重复的单集 NFO、JPG 和 PNG，支持手动恢复。"
     )
     plugin_icon = ""
-    plugin_version = "1.2.3"
+    plugin_version = "1.3.0"
     plugin_author = "hahahasc317"
     plugin_config_prefix = "mpstagefixer_"
     plugin_order = 15
@@ -118,6 +117,7 @@ class MPStageFixer(_PluginBase):
         logger.info(
             f"MPStageFixer：已{'启用' if self._enabled else '停用'}，"
             f"定向检测={self._quick_check}，扫描周期={self._sweep_cron}，"
+            f"重复配套文件隔离={'开' if self._orphan_clean else '关'}，"
             f"待复核自动判定={'开' if self._review_enabled else '关'}"
             f"（{self._review_cron}）"
         )
@@ -133,7 +133,7 @@ class MPStageFixer(_PluginBase):
             {
                 "cmd": "/mpstage_fix",
                 "event": EventType.PluginAction,
-                "desc": "立即扫描修复mp-stage残留",
+                "desc": "立即全量扫描修复 mp-stage 残留，按设置隔离重复配套文件",
                 "category": "",
                 "data": {"action": "mpstage_fix"},
             },
@@ -206,7 +206,13 @@ class MPStageFixer(_PluginBase):
                                         "component": "VSwitch",
                                         "props": {
                                             "model": "orphan_clean",
-                                            "label": "顺带清理孤儿边车（超24小时；单轮超50个自动刹车）",
+                                            "label": "全量扫描时隔离重复的单集配套文件",
+                                            "hint": (
+                                                "仅隔离旧名已无对应媒体、同集仅有一份现用媒体、同用途配套文件"
+                                                "逐字节相同的 NFO、JPG 和 PNG。三份文件须稳定至少 24 小时。"
+                                                "核验通过的文件超过 50 个时整批保留。可从 /config/mpstagefixer-quarantine/ 手动恢复。"
+                                            ),
+                                            "persistentHint": True,
                                         },
                                     }
                                 ],
@@ -287,6 +293,27 @@ class MPStageFixer(_PluginBase):
         content.extend(self._review_page_content())
         return content
 
+    @staticmethod
+    def _sidecar_summary(report: Dict[str, Any]) -> str:
+        """区分旧版删除报告与新版隔离报告，定向复查不处理配套文件。"""
+        if report.get("source") == "quick":
+            return ""
+        if report.get("orphan_clean") is False:
+            return "已关闭重复配套文件隔离。"
+        guard = report.get("orphan_guard", 0)
+        if "orphan_quarantined" not in report:
+            return (
+                f"旧版配套文件清理记录显示已删除 {report.get('orphan_deleted', 0)} 个，保护 {guard} 个。"
+                + ("当轮候选过多，未执行删除。" if report.get("orphan_braked") else "")
+            )
+        if report.get("orphan_braked"):
+            return "核验通过的重复配套文件超过 50 个，本轮暂停隔离，全部保留。"
+        count = report["orphan_quarantined"]
+        summary = f"单集配套文件已隔离 {count} 个，保护 {guard} 个。"
+        if count:
+            summary += "可从 /config/mpstagefixer-quarantine/ 按原相对路径手动恢复。"
+        return summary
+
     def _scan_page_content(self) -> List[dict]:
         """构造最近一次扫描修复报告内容。"""
         report = self.get_data(REPORT_KEY) or {}
@@ -303,9 +330,10 @@ class MPStageFixer(_PluginBase):
             f"扫描目录：{report.get('visited', '-')}　残留：{report.get('findings', '-')}",
             f"重建：{report.get('fixed', 0)}　清理重复：{report.get('dedup', 0)}"
             f"　失败：{report.get('failed', 0)}　需人工：{report.get('manual', 0)}",
-            f"孤儿边车：删除 {report.get('orphan_deleted', 0)} / 防护拦截 {report.get('orphan_guard', 0)}"
-            + ("（候选过多已刹车，未删除）" if report.get("orphan_braked") else ""),
         ]
+        sidecars = self._sidecar_summary(report)
+        if sidecars:
+            lines.append(sidecars)
         details = report.get("details") or []
         content = [
             {
@@ -570,6 +598,9 @@ class MPStageFixer(_PluginBase):
                 "findings": 0,
                 "visited": 0,
                 "details": [],
+                "orphan_clean": self._orphan_clean,
+                "orphan_quarantined": 0,
+                # 旧键仅计永久删除，隔离数单独记录。
                 "orphan_deleted": 0,
                 "orphan_guard": 0,
             }
@@ -594,10 +625,11 @@ class MPStageFixer(_PluginBase):
                 else:
                     logger.warning(f"MPStageFixer：[{result}] {detail}")
             if self._orphan_clean:
-                o_deleted, o_guard, o_braked = stagefix.clean_orphan_sidecars(apply=True)
-                report["orphan_deleted"] = o_deleted
+                quarantined, o_guard, o_braked = stagefix.clean_orphan_sidecars(apply=True)
+                report["orphan_quarantined"] = quarantined
                 report["orphan_guard"] = o_guard
                 report["orphan_braked"] = o_braked
+                logger.info(f"MPStageFixer：{self._sidecar_summary(report)}")
             # 定时扫描只在有修复结果/异常时通知；手动触发总是回报
             self._save_and_notify(report, always=source == "manual")
             return report
@@ -634,6 +666,7 @@ class MPStageFixer(_PluginBase):
                 "failed": 0,
                 "manual": 0,
                 "details": [],
+                "orphan_quarantined": 0,
                 "orphan_deleted": 0,
                 "orphan_guard": 0,
             }
@@ -665,6 +698,7 @@ class MPStageFixer(_PluginBase):
             + report.get("dedup", 0)
             + report.get("failed", 0)
             + report.get("manual", 0)
+            + report.get("orphan_quarantined", 0)
         )
         if report.get("orphan_braked") or report.get("aborted"):
             interesting += 1
@@ -679,8 +713,9 @@ class MPStageFixer(_PluginBase):
         details = report.get("details") or []
         if report.get("aborted"):
             lines.append(f"本轮扫描已中止：{report['aborted']}，下轮自动继续")
-        if report.get("orphan_braked"):
-            lines.append("孤儿边车候选数量异常，已刹车未删除，请检查 strm 是否缺失")
+        sidecars = self._sidecar_summary(report)
+        if sidecars:
+            lines.append(sidecars)
         if details:
             lines.extend(details[:5])
         self.post_message(mtype=None, title="MP暂存残留修复", text="\n".join(lines))

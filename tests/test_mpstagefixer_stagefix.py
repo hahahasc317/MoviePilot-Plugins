@@ -122,16 +122,21 @@ class RepairIdentityTest(unittest.TestCase):
 class OrphanSidecarTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = self.tmp.name
+        self.root = os.path.join(self.tmp.name, "media")
+        self.quarantine = Path(self.tmp.name) / "quarantine"
+        roots = patch.multiple(stagefix, ORPHAN_MEDIA_ROOT=self.root,
+                               ORPHAN_QUARANTINE_ROOT=str(self.quarantine))
+        roots.start()
+        self.addCleanup(roots.stop)
         self.old = time.time() - 3 * 86400
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _touch(self, rel, old=True):
+    def _touch(self, rel, old=True, data="x"):
         path = os.path.join(self.root, rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        Path(path).write_text("x")
+        Path(path).write_text(data)
         if old:
             os.utime(path, (self.old, self.old))
         return path
@@ -158,29 +163,145 @@ class OrphanSidecarTest(unittest.TestCase):
         candidates, guard = stagefix.find_orphan_sidecars(self.root)
         self.assertEqual((candidates, guard), ([], 1))
 
-    def test_brake_deletes_nothing(self):
-        self._touch("Show/Season 1/S01E01.strm")
-        paths = [self._touch(f"Show/Season 1/S01E{n:02d}.nfo") for n in range(2, 8)]
-        original = stagefix.ORPHAN_MEDIA_ROOT
-        stagefix.ORPHAN_MEDIA_ROOT = self.root
-        try:
-            deleted, _, braked = stagefix.clean_orphan_sidecars(apply=True, max_delete=3)
-        finally:
-            stagefix.ORPHAN_MEDIA_ROOT = original
-        self.assertEqual((deleted, braked), (0, True))
-        self.assertTrue(all(os.path.exists(p) for p in paths))
+    def _prefix(self, n=1):
+        return f"剧名 (2026)/Season 1/剧名 (2026) - S01E{n:02d} - 第 {n} 集 - "
 
-    def test_within_limit_deletes(self):
+    def _pair(self, n=1, suffix=".nfo", live="4k Vivid HDR"):
+        prefix = self._prefix(n)
+        old = self._touch(prefix + "2160p HDR" + suffix)
+        media = self._touch(prefix + live + ".strm", data="local-media")
+        peer = self._touch(prefix + live + suffix)
+        return Path(old), Path(media), Path(peer)
+
+    def test_missing_episode_kept_even_within_limit(self):
         self._touch("Show/Season 1/S01E01.strm")
         orphan = self._touch("Show/Season 1/S01E05.nfo")
-        original = stagefix.ORPHAN_MEDIA_ROOT
-        stagefix.ORPHAN_MEDIA_ROOT = self.root
-        try:
-            deleted, _, braked = stagefix.clean_orphan_sidecars(apply=True, max_delete=3)
-        finally:
-            stagefix.ORPHAN_MEDIA_ROOT = original
-        self.assertEqual((deleted, braked), (1, False))
-        self.assertFalse(os.path.exists(orphan))
+        self.assertEqual(stagefix.clean_orphan_sidecars(), (0, 1, False))
+        self.assertTrue(os.path.exists(orphan))
+
+    def test_dry_run_and_quarantine_preserve_media_and_relative_paths(self):
+        pairs = [self._pair(1), self._pair(2, ".jpg"), self._pair(3, "-thumb.png", "2160p DoVi HQ")]
+        self.assertEqual(stagefix.clean_orphan_sidecars(apply=False), (3, 0, False))
+        self.assertFalse(self.quarantine.exists())
+        self.assertTrue(all(old.exists() for old, _, _ in pairs))
+        self.assertEqual(stagefix.clean_orphan_sidecars(), (3, 0, False))
+        batch, = self.quarantine.iterdir()
+        for old, media, peer in pairs:
+            self.assertFalse(old.exists())
+            self.assertEqual((batch / old.relative_to(self.root)).read_bytes(), peer.read_bytes())
+            self.assertEqual(media.read_text(), "local-media")
+        self.assertEqual(stagefix.clean_orphan_sidecars(), (0, 0, False))
+
+    def test_batch_limit_counts_only_verified_duplicates(self):
+        pairs = [self._pair(n) for n in range(1, 52)]
+        self.assertEqual(stagefix.clean_orphan_sidecars(max_delete=100), (0, 51, True))
+        self.assertFalse(self.quarantine.exists())
+        self.assertTrue(all(old.exists() for old, _, _ in pairs))
+        self._touch(self._prefix(51) + "4k Vivid HDR.nfo", data="y")
+        self.assertEqual(stagefix.clean_orphan_sidecars(apply=False), (50, 1, False))
+        self.assertEqual(stagefix.clean_orphan_sidecars(max_delete=49), (0, 51, True))
+        # 原始候选仍有 51 个，唯一符合的重复件不被其余 50 个不确定项阻挡。
+        for n in range(2, 51):
+            self._touch(self._prefix(n) + "4k Vivid HDR.nfo", data="y")
+        self.assertEqual(stagefix.clean_orphan_sidecars(), (1, 50, False))
+        self.assertTrue(all(old.exists() for old, _, _ in pairs[1:]))
+
+    def test_different_or_missing_content_and_image_role_are_kept(self):
+        nfo, _, _ = self._pair(1)
+        self._touch(self._prefix(1) + "4k Vivid HDR.nfo", data="y")
+        thumb, _, peer = self._pair(2, "-thumb.jpg")
+        peer.rename(peer.with_name(peer.name.replace("-thumb", "-poster")))
+        image, _, peer = self._pair(3, ".jpg")
+        peer.unlink()
+        differing, _, _ = self._pair(4, ".jpg")
+        self._touch(self._prefix(4) + "4k Vivid HDR.jpg", data="y")
+        empty, _, _ = self._pair(5)
+        for quality in ("4k Vivid HDR", "2160p HDR"):
+            self._touch(self._prefix(5) + quality + ".nfo", data="")
+        blank, _, _ = self._pair(6)
+        self._touch(self._prefix(6) + "4k Vivid HDR.strm", data=" \n")
+        self.assertEqual(stagefix.clean_orphan_sidecars(), (0, 6, False))
+        self.assertTrue(all(f.exists() for f in (nfo, thumb, image, differing, empty, blank)))
+
+    def test_other_series_season_or_ambiguous_media_are_kept(self):
+        name = "剧名 (2026) - S01E01 - 第 1 集 - 2160p HDR.nfo"
+        live = "剧名 (2026) - S01E01 - 第 1 集 - 2160p"
+        for other in (live.replace("剧名", "另一剧"), live.replace("S01", "S02"),
+                      live.replace("第 1 集", "第 2 集"), live.replace("E01", "E01-E02")):
+            self.assertIsNone(stagefix._episode_owner([name, other + ".mkv", other + ".nfo"], name))
+        old, _, _ = self._pair()
+        self._touch(self._prefix() + "1080p.mkv")
+        self.assertEqual(stagefix.clean_orphan_sidecars(), (0, 1, False))
+        self.assertTrue(old.exists())
+
+    def test_fresh_sidecar_or_new_owner_blocks_quarantine(self):
+        pairs = [self._pair(i) for i in (1, 2, 3)]
+        for i, pair in enumerate(pairs):
+            os.utime(pair[i], None)
+        self.assertEqual(stagefix.clean_orphan_sidecars(), (0, 3, False))
+        self.assertTrue(all(old.exists() for old, _, _ in pairs))
+
+    def test_links_are_never_quarantined_or_followed(self):
+        target = Path(self._touch("other/file.bin"))
+        for index in range(3):
+            path = self._pair(index + 1)[index]
+            path.unlink()
+            path.symlink_to(target)
+        old, _, _ = self._pair(4)
+        os.link(old, Path(self.root) / "other/linked")
+        self.assertEqual(stagefix.clean_orphan_sidecars(), (0, 4, False))
+        self.assertFalse(self.quarantine.exists())
+        self.assertEqual(target.read_text(), "x")
+
+    def test_backup_failure_or_symlink_root_leaves_source_untouched(self):
+        old, _, _ = self._pair()
+        self.quarantine.symlink_to(self.root, target_is_directory=True)
+        self.assertEqual(stagefix.clean_orphan_sidecars(), (0, 1, False))
+        self.quarantine.unlink()
+        with patch.object(stagefix.os, "fsync", side_effect=OSError("full")):
+            self.assertEqual(stagefix.clean_orphan_sidecars(), (0, 1, False))
+        self.assertTrue(old.exists())
+
+    def test_bad_backup_is_not_published_or_removed_from_media(self):
+        old, _, _ = self._pair()
+        read = stagefix._read_sidecar
+
+        def corrupt_backup(fd, name):
+            return b"corrupt" if name.endswith(".partial") else read(fd, name)
+
+        with patch.object(stagefix, "_read_sidecar", side_effect=corrupt_backup):
+            self.assertEqual(stagefix.clean_orphan_sidecars(), (0, 1, False))
+        self.assertTrue(old.exists())
+        self.assertFalse(list(self.quarantine.rglob("*.nfo")))
+
+    def test_replaced_original_during_backup_is_kept_even_if_bytes_match(self):
+        old, _, _ = self._pair()
+        publish = stagefix.os.link
+
+        def swap_and_publish(*args, **kwargs):
+            newer = old.with_suffix(".tmp")
+            newer.write_bytes(old.read_bytes())
+            os.utime(newer, (self.old, self.old))
+            newer.replace(old)
+            return publish(*args, **kwargs)
+
+        with patch.object(stagefix.os, "link", side_effect=swap_and_publish):
+            self.assertEqual(stagefix.clean_orphan_sidecars(), (0, 1, False))
+        self.assertTrue(old.exists())
+
+    def test_changed_file_or_new_owner_during_backup_keeps_original(self):
+        old, _, _ = self._pair()
+        read = stagefix._read_sidecar
+
+        def change_during_verification(fd, name):
+            data = read(fd, name)
+            if self.quarantine.exists() and list(self.quarantine.rglob("*.nfo")):
+                self._touch(self._prefix() + "1080p.mkv")
+            return data
+
+        with patch.object(stagefix, "_read_sidecar", side_effect=change_during_verification):
+            self.assertEqual(stagefix.clean_orphan_sidecars(), (0, 1, False))
+        self.assertTrue(old.exists())
 
 
 if __name__ == "__main__":
