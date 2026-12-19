@@ -31,11 +31,11 @@ class MPStageFixer(_PluginBase):
     plugin_name = "MP暂存残留修复"
     plugin_desc = (
         "自动检测并修复 115 网盘上的 mp-stage 暂存残留（CD2 带**尾巴 / Plus 丢扩展名变体），"
-        "SHA1 秒传重建恢复 strm 缺集；整理完成后即时定向检测 + 定时全量扫描兜底；"
+        "SHA1 秒传重建恢复 strm 缺集；整理完成约 7 分钟后定向检测，定时全量扫描兜底；"
         "定时核验 durable 整理待复核任务，仅对目标可证实的步骤自动判定 applied。"
     )
     plugin_icon = ""
-    plugin_version = "1.2.2"
+    plugin_version = "1.2.3"
     plugin_author = "hahahasc317"
     plugin_config_prefix = "mpstagefixer_"
     plugin_order = 15
@@ -117,7 +117,7 @@ class MPStageFixer(_PluginBase):
         self._review_cron = review_cron or DEFAULT_REVIEW_CRON
         logger.info(
             f"MPStageFixer：已{'启用' if self._enabled else '停用'}，"
-            f"即时检测={self._quick_check}，扫描周期={self._sweep_cron}，"
+            f"定向检测={self._quick_check}，扫描周期={self._sweep_cron}，"
             f"待复核自动判定={'开' if self._review_enabled else '关'}"
             f"（{self._review_cron}）"
         )
@@ -180,7 +180,7 @@ class MPStageFixer(_PluginBase):
                                         "component": "VSwitch",
                                         "props": {
                                             "model": "quick_check",
-                                            "label": "整理完成后即时定向检测（约2分钟后复查目标目录）",
+                                            "label": f"整理完成后定向检测（约{QUICK_DELAY_SECONDS // 60}分钟后复查目标目录）",
                                         },
                                     }
                                 ],
@@ -424,19 +424,34 @@ class MPStageFixer(_PluginBase):
         dir_path = self._normalize_115_dir(str(path))
         if not dir_path:
             return
+        self._schedule_quick_check(dir_path)
+
+    def _schedule_quick_check(self, dir_path: str, retries: int = 0) -> None:
+        """相同目录由宿主按任务 ID 替换，从最后一次整理起计算等待时间。"""
+        job_id = "quick-" + hashlib.md5(dir_path.encode("utf-8")).hexdigest()[:12]
+        delay = QUICK_RETRY_SECONDS if retries else QUICK_DELAY_SECONDS
+        kwargs = {"dir_path": dir_path}
+        if retries:
+            job_id += f"-r{retries}"
+            kwargs["retries"] = retries
         try:
-            job_id = "quick-" + hashlib.md5(dir_path.encode("utf-8")).hexdigest()[:12]
-            add_plugin_once_job(
+            scheduled = add_plugin_once_job(
                 self.__class__.__name__,
                 job_id,
                 self._run_quick_check,
-                name="mp-stage 定向复查",
-                delay_seconds=QUICK_DELAY_SECONDS,
-                func_kwargs={"dir_path": dir_path},
+                name="mp-stage 定向复查（重排）" if retries else "mp-stage 定向复查",
+                delay_seconds=delay,
+                func_kwargs=kwargs,
             )
-            logger.info(f"MPStageFixer：已排队 {QUICK_DELAY_SECONDS}s 后定向复查 {dir_path}")
         except Exception as err:
             logger.error(f"MPStageFixer：排队定向复查失败：{err}")
+            return
+        if not scheduled:
+            logger.warning(f"MPStageFixer：定向复查未排入调度，交由定时扫描覆盖：{dir_path}")
+        elif retries:
+            logger.info(f"MPStageFixer：扫描任务占用中，{delay}s 后重试定向复查：{dir_path}")
+        else:
+            logger.info(f"MPStageFixer：已排队 {delay}s 后定向复查 {dir_path}")
 
     @eventmanager.register(EventType.PluginAction)
     def on_plugin_action(self, event: Event = None) -> None:
@@ -591,25 +606,13 @@ class MPStageFixer(_PluginBase):
 
     def _run_quick_check(self, dir_path: str, retries: int = 0) -> None:
         """定向复查单个网盘目录并修复其中的暂存残留；扫描占用时稍后重排。"""
-        if not self._enabled:
+        if not self._enabled or not self._quick_check:
             return
         if not RUN_LOCK.acquire(blocking=False):
             if retries >= QUICK_MAX_RETRIES:
                 logger.info(f"MPStageFixer：扫描任务持续占用，定向复查交由定时扫描覆盖：{dir_path}")
                 return
-            try:
-                job_id = "quick-" + hashlib.md5(dir_path.encode("utf-8")).hexdigest()[:12] + f"-r{retries + 1}"
-                add_plugin_once_job(
-                    self.__class__.__name__,
-                    job_id,
-                    self._run_quick_check,
-                    name="mp-stage 定向复查（重排）",
-                    delay_seconds=QUICK_RETRY_SECONDS,
-                    func_kwargs={"dir_path": dir_path, "retries": retries + 1},
-                )
-                logger.info(f"MPStageFixer：扫描任务占用中，{QUICK_RETRY_SECONDS}s 后重试定向复查：{dir_path}")
-            except Exception as err:
-                logger.error(f"MPStageFixer：定向复查重排失败：{err}")
+            self._schedule_quick_check(dir_path, retries + 1)
             return
         try:
             from . import stagefix
@@ -685,11 +688,10 @@ class MPStageFixer(_PluginBase):
     @staticmethod
     def _normalize_115_dir(path: str) -> Optional[str]:
         """把整理目标目录路径归一化为 115 网盘 /最近接收/... 路径。"""
-        cleaned = path.strip()
+        cleaned = path.strip().rstrip("/")
         for prefix in ("/115open/最近接收", "/最近接收"):
-            if cleaned.startswith(prefix):
-                normalized = "/最近接收" + cleaned[len(prefix):]
-                return normalized or "/最近接收"
+            if cleaned == prefix or cleaned.startswith(prefix + "/"):
+                return "/最近接收" + cleaned[len(prefix):]
         return None
 
     @staticmethod

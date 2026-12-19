@@ -6,6 +6,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1] / "plugins.v3" / "varietypurifier"
 
@@ -150,6 +151,78 @@ class SourceByHashTest(unittest.TestCase):
     def test_unknown_defaults_to_subscription(self):
         self.plugin._lookup_source_from_history = lambda path: None
         self.assertFalse(self.plugin._is_manual_torrent("/downloads/Unknown/x.mkv"))
+
+    def test_download_replaces_cached_source_in_both_directions(self):
+        path = "/downloads/Some.Pack/Show.E01.mkv"
+        self.assertTrue(self.plugin._is_manual_torrent(path))
+        for source, manual in (("Subscribe|12", False), ("Manual", True)):
+            self.plugin.on_download_added(NS(event_data={"source": source, "hash": "def456"}))
+            self.assertEqual(self.plugin._is_manual_torrent(path), manual)
+
+    def test_new_download_invalidates_a_cached_miss(self):
+        path = "/downloads/New.Pack/Show.加更.mkv"
+        self.plugin._lookup_source_from_history = lambda path: None
+        self.assertFalse(self.plugin._is_manual_torrent(path))
+        _FakeHistoryOper.files[path] = "NEW"
+        self.plugin.on_download_added(NS(event_data=NS(source="Manual", hash="new")))
+        self.assertTrue(self.plugin._is_manual_torrent(path))
+
+    def test_download_arriving_during_lookup_wins_over_stale_result(self):
+        path = "/downloads/Some.Pack/Show.E01.mkv"
+
+        def late_history(download_hash):
+            self.plugin.on_download_added(NS(event_data={"source": "Manual", "hash": download_hash}))
+            return NS(note={"source": "Subscribe|2"})
+
+        with patch.object(_FakeHistoryOper, "get_by_hash", side_effect=late_history):
+            self.assertTrue(self.plugin._is_manual_torrent(path))
+        self.assertTrue(self.plugin._is_manual_torrent(path))
+
+    def test_cache_bounded_and_ttl_preserves_directory_fallback(self):
+        self.plugin._lookup_source_from_history = Mock(return_value=True)
+        with patch.object(vp, "HISTORY_CACHE_CAP", 4), patch.object(vp.time, "monotonic", return_value=10) as now:
+            self.assertTrue(self.plugin._is_manual_torrent("/downloads/Pack/E1.mkv"))
+            self.assertTrue(self.plugin._is_manual_torrent("/downloads/Pack/E2.mkv"))
+            self.assertEqual(self.plugin._lookup_source_from_history.call_count, 1)
+            now.return_value += vp.HISTORY_LOOKUP_TTL
+            self.plugin._lookup_source_from_history.return_value = False
+            self.assertFalse(self.plugin._is_manual_torrent("/downloads/Pack/E2.mkv"))
+            self.assertEqual(self.plugin._lookup_source_from_history.call_count, 2)
+            for i in range(10):
+                self.plugin._is_manual_torrent(f"/downloads/Pack{i}/E1.mkv")
+            self.assertLessEqual(len(self.plugin._history_cache), 4)
+
+
+class TransferTest(unittest.TestCase):
+    def setUp(self):
+        self.plugin = make_plugin()
+        self.plugin._is_manual_torrent = Mock(return_value=False)
+
+    def _transfer(self, name, category="综艺", media_type=MediaType.TV, episode=1):
+        data = NS(
+            cancel=False,
+            fileitem=NS(name=name, path=f"/downloads/Pack/{name}"),
+            mediainfo=NS(type=media_type, library_category=category),
+            meta=NS(begin_episode=episode),
+        )
+        self.plugin.on_transfer_intercept(NS(event_data=data))
+        return data
+
+    def test_only_candidates_for_manual_exemption_need_history(self):
+        self.assertFalse(self._transfer("Show.E01.mkv").cancel)
+        self.assertFalse(self._transfer("Show.花絮.mkv", category="国产剧").cancel)
+        self.assertFalse(self._transfer("Movie.花絮.mkv", media_type=MediaType.MOVIE).cancel)
+        self.plugin._exempt_manual = False
+        self.assertTrue(self._transfer("Show.花絮.mkv").cancel)
+        self.plugin._is_manual_torrent.assert_not_called()
+
+    def test_manual_exemption_still_covers_all_three_block_reasons(self):
+        for name, episode in (("Show.花絮.mkv", 1), ("Show.Part2.mkv", 1), ("Show.E00.mkv", 0)):
+            with self.subTest(name=name):
+                self.plugin._is_manual_torrent.return_value = False
+                self.assertTrue(self._transfer(name, episode=episode).cancel)
+                self.plugin._is_manual_torrent.return_value = True
+                self.assertFalse(self._transfer(name, episode=episode).cancel)
 
 
 if __name__ == "__main__":

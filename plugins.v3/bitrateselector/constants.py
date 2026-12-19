@@ -4,6 +4,8 @@ import re
 
 # 单集时长缓存的存活时间（秒）
 RUNTIME_CACHE_TTL_SECONDS = 6 * 3600
+# 同一批候选共享空结果，短暂失败后允许尽快重试
+RUNTIME_MISS_TTL_SECONDS = 60
 # 洗版码率基线在插件数据中的存储键
 WASH_BASELINES_KEY = "wash_baselines"
 # 洗版基线与库内实测/既有值之间的最大合理倍差，超出视为异常需校正或拒绝记录
@@ -50,7 +52,9 @@ IMPLAUSIBLE_WEB_MBPS = 50.0
 DISC_SOURCE_RE = re.compile(r"remux|blu-?ray|bdmv|uhd\s*bd|原盘", re.IGNORECASE)
 # 标题声明的集数范围：E01-E30 / EP01~EP30 / 第1-30集；全30集 / 共30集
 TITLE_EP_RANGE_RE = re.compile(
-    r"(?:\bE[Pp]?|第)\s*(\d{1,4})\s*(?:-|~|～|—|至)\s*(?:E[Pp]?)?\s*(\d{1,4})", re.IGNORECASE
+    r"(?:(?<![a-z0-9])(?:S(?P<season>\d{1,3}))?EP?|第)\s*(?P<start>\d{1,4})"
+    r"\s*(?:-|~|～|—|至)\s*(?:S(?P=season))?(?:EP?)?\s*(?P<end>\d{1,4})(?!\d|[pi]\b)",
+    re.IGNORECASE,
 )
 TITLE_EP_TOTAL_RE = re.compile(r"[全共]\s*(\d{1,4})\s*集")
 # 库内实测与基线相差超过该比例即重新校准（统一为含音轨的整体码率口径）

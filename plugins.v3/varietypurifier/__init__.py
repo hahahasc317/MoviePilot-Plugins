@@ -2,7 +2,7 @@ import json
 import threading
 import time
 import os
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.plugins import _PluginBase
 from app.sdk.events import Event, eventmanager
@@ -19,6 +19,8 @@ NOTIFY_DEBOUNCE_SECONDS = 30
 BLOCKS_CAP = 50
 # 下载历史来源查询结果的缓存时长（秒），避免整理时每个文件都查一次数据库
 HISTORY_LOOKUP_TTL = 600
+HISTORY_CACHE_CAP = 1024
+HistoryCache = Dict[str, Tuple[float, Optional[bool]]]
 # 选种阶段处理优先级：须早于码率优选（默认 10），先剔除非正片候选再比码率，
 # 否则高码的加更包可能先把同集干净的正片版本淘汰掉
 SELECTION_PRIORITY = 5
@@ -34,7 +36,7 @@ class VarietyPurifier(_PluginBase):
         "被拦文件保留在下载目录不影响做种。"
     )
     plugin_icon = ""
-    plugin_version = "1.3.0"
+    plugin_version = "1.3.1"
     plugin_author = "hahahasc317"
     plugin_config_prefix = "varietypurifier_"
     plugin_order = 16
@@ -53,7 +55,8 @@ class VarietyPurifier(_PluginBase):
     _notify_buffer: List[str] = []
     _notify_timer: Optional[threading.Timer] = None
     _notify_lock = threading.Lock()
-    _history_cache: Dict[str, Tuple[float, Optional[bool]]] = {}
+    _source_lock = threading.RLock()
+    _history_cache: HistoryCache = {}
 
     def _check_local_shadow(self) -> List[str]:
         """
@@ -106,11 +109,12 @@ class VarietyPurifier(_PluginBase):
         except Exception as err:
             logger.warning(f"{self.plugin_name}：本地副本检查失败：{err}")
         self._notify_buffer = []
-        self._history_cache = {}
         if self._notify_timer is not None:
             self._notify_timer.cancel()
             self._notify_timer = None
         if not config:
+            with self._source_lock:
+                self._history_cache = {}
             return
         self._enabled = bool(config.get("enabled") or False)
         self._scope_variety_only = bool(config.get("scope_variety_only", True))
@@ -126,10 +130,12 @@ class VarietyPurifier(_PluginBase):
             )
         else:
             self._keywords = DEFAULT_KEYWORDS
-        self._torrent_sources = self.get_data(DATA_SOURCES_KEY) or {}
-        self._prune_sources()
-        if self._enabled:
-            self._seed_sources_from_history()
+        with self._source_lock:
+            self._history_cache = {}
+            self._torrent_sources = self.get_data(DATA_SOURCES_KEY) or {}
+            self._prune_sources()
+            if self._enabled:
+                self._seed_sources_from_history()
         logger.info(
             f"综艺正片净化：已{'启用' if self._enabled else '停用'}，"
             f"仅综艺={self._scope_variety_only}，拦Part={self._block_parts}，"
@@ -330,13 +336,15 @@ class VarietyPurifier(_PluginBase):
             title = self._extract_torrent_title(context)
             if not title and not torrent_hash:
                 return
-            if torrent_hash:
-                # 按种子 hash 记录：整理时由文件路径反查 hash，不依赖标题与目录名一致
-                self._torrent_sources[f"hash:{str(torrent_hash).lower()}"] = record
-            if title:
-                self._torrent_sources[title] = dict(record)
-            self._prune_sources()
-            self.save_data(DATA_SOURCES_KEY, self._torrent_sources)
+            with self._source_lock:
+                if torrent_hash:
+                    self._torrent_sources[f"hash:{str(torrent_hash).lower()}"] = record
+                if title:
+                    self._torrent_sources[title] = dict(record)
+                # 新下载可能复用旧路径，也可能补齐此前查不到的 hash。换新缓存使在途查询失效。
+                self._history_cache = {}
+                self._prune_sources()
+                self.save_data(DATA_SOURCES_KEY, self._torrent_sources)
         except Exception as err:
             logger.error(f"综艺正片净化：记录下载来源失败：{err}")
 
@@ -374,10 +382,9 @@ class VarietyPurifier(_PluginBase):
                 scope_variety_only=self._scope_variety_only,
                 block_parts=self._block_parts,
                 block_special_ep=self._block_special_ep,
-                is_manual_source=self._is_manual_torrent(path),
-                exempt_manual=self._exempt_manual,
             )
-            if result == "allow":
+            # 仅对可能拦截的文件核实手动来源，跳过正片、电影和范围外文件的数据库查询。
+            if result == "allow" or (self._exempt_manual and self._is_manual_torrent(path)):
                 return
             reason = {
                 "blocked:e00": "E00 特殊集号",
@@ -487,32 +494,47 @@ class VarietyPurifier(_PluginBase):
         优先由文件路径在下载文件记录中反查种子 hash，再按 hash 取下载事件记录的来源
         或下载历史的 note.source；查不到 hash 时退回旧的「种子目录名 ↔ 标题」映射。
         """
-        by_hash = self._source_by_hash(path)
+        # 查询下载历史时不持锁。若期间收到了新下载事件，按新映射重新判定一次。
+        for _ in range(2):
+            with self._source_lock:
+                cache = self._history_cache
+            manual = self._resolve_source(path, cache)
+            with self._source_lock:
+                if cache is self._history_cache:
+                    break
+        return manual
+
+    def _resolve_source(self, path: str, cache: HistoryCache) -> bool:
+        by_hash = self._cached_source(cache, f"hash-path:{path}", self._source_by_hash, path)
         if by_hash is not None:
             return by_hash
         directory = self._torrent_dir(path)
         if directory:
-            entry = self._torrent_sources.get(directory)
+            with self._source_lock:
+                entry = self._torrent_sources.get(directory)
             if entry is not None:
                 return bool(entry.get("manual"))
-        cache_key = directory or path
-        cached = self._history_cache.get(cache_key)
-        if cached is not None and time.time() - cached[0] < HISTORY_LOOKUP_TTL:
-            history_manual = cached[1]
-        else:
-            history_manual = self._lookup_source_from_history(path)
-            self._history_cache[cache_key] = (time.time(), history_manual)
-        if history_manual is not None:
-            return history_manual
-        # 未知来源按订阅处理（过滤生效是安全方向）
-        return False
+        # 未知来源仍按订阅处理。
+        return bool(self._cached_source(cache, directory or path, self._lookup_source_from_history, path))
+
+    def _cached_source(
+        self, cache: HistoryCache, key: str, lookup: Callable[[str], Optional[bool]], path: str,
+    ) -> Optional[bool]:
+        """短期缓存路径和目录的查询结果，包括无法判定的来源。"""
+        with self._source_lock:
+            cached = cache.get(key)
+            if cached is not None and time.monotonic() - cached[0] < HISTORY_LOOKUP_TTL:
+                return cached[1]
+        result = lookup(path)
+        with self._source_lock:
+            if cache is self._history_cache:
+                if len(cache) >= HISTORY_CACHE_CAP and key not in cache:
+                    cache.pop(next(iter(cache)))
+                cache[key] = (time.monotonic(), result)
+        return result
 
     def _source_by_hash(self, path: str) -> Optional[bool]:
         """按文件路径反查种子 hash 判别来源；无法判别时返回 None。"""
-        cache_key = f"hash-path:{path}"
-        cached = self._history_cache.get(cache_key)
-        if cached is not None and time.time() - cached[0] < HISTORY_LOOKUP_TTL:
-            return cached[1]
         result: Optional[bool] = None
         try:
             from app.db.oper.downloadhistory import (  # pylint: disable=import-outside-toplevel
@@ -522,7 +544,8 @@ class VarietyPurifier(_PluginBase):
             oper = DownloadHistoryOper()
             torrent_hash = oper.get_hash_by_fullpath(path)
             if torrent_hash:
-                entry = self._torrent_sources.get(f"hash:{str(torrent_hash).lower()}")
+                with self._source_lock:
+                    entry = self._torrent_sources.get(f"hash:{str(torrent_hash).lower()}")
                 if entry is not None:
                     result = bool(entry.get("manual"))
                 else:
@@ -533,7 +556,6 @@ class VarietyPurifier(_PluginBase):
         except Exception as err:
             logger.debug(f"综艺正片净化：按 hash 判别来源失败，退回目录映射：{err}")
             result = None
-        self._history_cache[cache_key] = (time.time(), result)
         return result
 
     @staticmethod

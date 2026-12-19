@@ -137,20 +137,27 @@ class WashMixin:
         span = self._candidate_episode_span(meta, target_episodes)
         if span is not None:
             target_episodes &= span
+            if not target_episodes:
+                return []
+        # 种子大小对应整个包，选集只限制可下载范围。与下载后记账保持相同口径。
+        coverage = set(getattr(meta, "episode_list", None) or [])
         selected_episodes = getattr(context, "selected_episodes", None)
-        if selected_episodes is None:
-            selected_episodes = meta.episode_list if meta else []
-        candidate_mbps, candidate_source = self._estimate_bitrate_ex(
-            context, set(selected_episodes) if selected_episodes else set()
-        )
+        if not selected_episodes:
+            selected_episodes = coverage
+        elif coverage:
+            selected_episodes = coverage.intersection(int(ep) for ep in selected_episodes)
+            if not selected_episodes:
+                return []
+        candidate_mbps, candidate_source = self._estimate_bitrate_ex(context, coverage)
         if candidate_source == "implausible":
             # 码率估算不可信（集数识别错误）时不能回退规则判定：规则会照常放行
             return []
         if candidate_mbps is None:
             return None
-        episode_baselines = self._wash_baseline_entry(subscribe).get("episodes") or {}
-        baseline_sources = self._wash_baseline_entry(subscribe).get("ep_sources") or {}
-        episode_floors = self._wash_baseline_entry(subscribe).get("ep_floors") or {}
+        entry = self._wash_baseline_entry(subscribe)
+        episode_baselines = entry.get("episodes") or {}
+        baseline_sources = entry.get("ep_sources") or {}
+        episode_floors = entry.get("ep_floors") or {}
         if not episode_baselines:
             logger.info(
                 "码率优选：订阅尚无任何已入库集码率基线，"
@@ -162,7 +169,7 @@ class WashMixin:
         )
         # 订阅无下载记录的集按媒体库实际文件区分：库里没有 → 真缺，按补缺放行，
         # 不拿可能来自未完成下载的基线去比；库里有 → 按码率比较，防止低码覆盖
-        present = self._library_present_episodes(subscribe)
+        present = self._library_present_episodes(subscribe) if target_episodes - downloaded else None
 
         def _really_missing(episode: int) -> bool:
             """订阅无下载记录且媒体库里确实没有该集文件。"""
@@ -335,8 +342,7 @@ class WashMixin:
         span_end = getattr(meta, "end_episode", None) or getattr(meta, "total_episode", None)
         if not span_end or span_end < span_start:
             return None
-        span = set(range(span_start, span_end + 1)) & target_episodes
-        return span or None
+        return {ep for ep in target_episodes if span_start <= ep <= span_end}
 
     def _wash_baseline_entry(self, subscribe: Any) -> Dict[str, Any]:
         """读取指定订阅媒体与季的码率基线记录。"""

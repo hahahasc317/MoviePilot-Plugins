@@ -37,13 +37,17 @@ class CleanupMixin:
             return None
         if getattr(media, "type", None) not in (MediaType.TV, MediaType.TV.value, "电视剧"):
             return None
-        episodes = sorted({int(e) for e in (getattr(meta, "episode_list", None) or []) if e})
-        if not episodes:
-            begin = getattr(meta, "begin_episode", None)
-            episodes = [int(begin)] if begin else []
+        # 入库标记会作为删除依据。缺季号时不能默认第一季，集号列表损坏时也不能只记首集。
+        season = self._parse_season(getattr(meta, "begin_season", None))
+        end_season = getattr(meta, "end_season", None)
+        if not season or (end_season is not None and self._parse_season(end_season) != season):
+            return None
+        raw_episodes = getattr(meta, "episode_list", None)
+        if raw_episodes is None or (isinstance(raw_episodes, (list, tuple, set)) and not raw_episodes):
+            raw_episodes = getattr(meta, "begin_episode", None)
+        episodes = sorted(self._parse_episodes(raw_episodes))
         if not episodes:
             return None
-        season = int(getattr(meta, "begin_season", None) or 1)
         key = self._transfer_media_key(media, season)
         if not key:
             return None
@@ -67,38 +71,57 @@ class CleanupMixin:
     # ---------- 解析工具 ----------
 
     @staticmethod
+    def _is_zero_progress(raw: Any) -> bool:
+        """仅接受下载器明确返回的数值零或零值文本。缺失、异常值均不清理。"""
+        if isinstance(raw, str):
+            return re.fullmatch(r"0+(?:\.0+)?", raw.strip()) is not None
+        return isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw == 0
+
+    @staticmethod
     def _parse_season(raw: Any) -> Optional[int]:
         """解析下载任务的季号：1 / "S01" / [1]；多季或无法解析返回 None。"""
         if isinstance(raw, (list, tuple, set)):
-            values = list(raw)
-            return CleanupMixin._parse_season(values[0]) if len(values) == 1 else None
-        if raw is None or raw == "":
+            if len(raw) != 1:
+                return None
+            raw = next(iter(raw))
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw if raw > 0 else None
+        if not isinstance(raw, str):
             return None
-        if isinstance(raw, int):
-            return raw
-        found = re.findall(r"\d+", str(raw))
-        return int(found[0]) if len(found) == 1 else None
+        match = re.fullmatch(r"(?:S(?:eason)?\s*)?([0-9]+)", raw.strip(), re.IGNORECASE)
+        if not match:
+            return None
+        try:
+            return int(match.group(1)) or None
+        except ValueError:
+            return None
 
     @staticmethod
     def _parse_episodes(raw: Any) -> Set[int]:
-        """解析下载任务覆盖的集号：10 / "E10" / "E10-E12" / [10, 11]；无法解析返回空集。"""
-        if raw is None or raw == "":
-            return set()
-        if isinstance(raw, int):
-            return {raw}
-        if isinstance(raw, (list, tuple, set)):
-            result: Set[int] = set()
-            for item in raw:
-                result |= CleanupMixin._parse_episodes(item)
-            return result
-        text = str(raw)
-        result = set()
-        for start, end in re.findall(r"(\d+)\s*(?:-\s*[Ee]?[Pp]?\s*(\d+))?", text):
-            begin = int(start)
-            stop = int(end) if end else begin
-            if stop < begin or stop - begin > 500:
+        """整项解析单集、连续范围及列表。任一项不明确就放弃整个任务。"""
+        items = raw if isinstance(raw, (list, tuple, set)) else (raw,)
+        result: Set[int] = set()
+        for item in items:
+            if isinstance(item, int) and not isinstance(item, bool) and item > 0:
+                result.add(item)
+                continue
+            if not isinstance(item, str):
                 return set()
-            result |= set(range(begin, stop + 1))
+            for part in item.split(","):
+                match = re.fullmatch(
+                    r"(?:EP?\s*)?([0-9]+)(?:\s*[-~～至]\s*(?:EP?\s*)?([0-9]+))?",
+                    part.strip(), re.IGNORECASE,
+                )
+                if not match:
+                    return set()
+                try:
+                    begin = int(match.group(1))
+                    stop = int(match.group(2)) if match.group(2) else begin
+                except ValueError:
+                    return set()
+                if begin <= 0 or stop < begin or stop - begin > 500:
+                    return set()
+                result.update(range(begin, stop + 1))
         return result
 
     @staticmethod
@@ -143,11 +166,7 @@ class CleanupMixin:
             torrent_hash = str(getattr(torrent, "hash", "") or "")
             if not torrent_hash:
                 continue
-            try:
-                progress = float(getattr(torrent, "progress", 0) or 0)
-            except (TypeError, ValueError):
-                continue
-            if progress > 0:
+            if not self._is_zero_progress(getattr(torrent, "progress", None)):
                 continue
             media = getattr(torrent, "media", None)
             if media is None:
@@ -159,8 +178,8 @@ class CleanupMixin:
             episodes = self._parse_episodes(getattr(media, "episode", None))
             if not (source and media_id and season and episodes):
                 continue
-            entry = marks.get(f"{source}:{media_id}:{season}") or {}
-            if not entry:
+            entry = marks.get(f"{source}:{media_id}:{season}")
+            if not isinstance(entry, dict) or not entry:
                 continue
             history = histories.get(torrent_hash) or histories.get(torrent_hash.lower())
             if history is None or not self._is_subscribe_note(getattr(history, "note", None)):
@@ -168,7 +187,11 @@ class CleanupMixin:
             added = self._parse_history_time(getattr(history, "date", None))
             if added is None or now - added < CLEANUP_MIN_AGE_SECONDS:
                 continue
-            if not all(float(entry.get(str(ep), 0)) > added for ep in episodes):
+            try:
+                replaced = all(added < float(entry.get(str(ep), 0)) <= now for ep in episodes)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not replaced:
                 continue
             label = (
                 f"{getattr(media, 'title', '') or getattr(torrent, 'name', '') or ''} "
@@ -203,7 +226,10 @@ class CleanupMixin:
 
         chain = DownloadChain()
         torrents = chain.downloading(None) or []
-        stalled = [t for t in torrents if not float(getattr(t, "progress", 0) or 0) and getattr(t, "hash", None)]
+        stalled = [
+            t for t in torrents
+            if getattr(t, "hash", None) and self._is_zero_progress(getattr(t, "progress", None))
+        ]
         if not stalled:
             return {"success": True, "removed": 0}
         histories = DownloadHistoryOper().get_by_hashes([str(t.hash) for t in stalled]) or {}

@@ -35,9 +35,10 @@ class SelectionMixin:
         去重键只看剧集与版本标签，不含码率。
         """
         now = time.time()
+        previous = self.get_data(SELECTION_NOTICE_KEY) or {}
         sent: Dict[str, float] = {
             key: ts
-            for key, ts in (self.get_data(SELECTION_NOTICE_KEY) or {}).items()
+            for key, ts in previous.items()
             if now - float(ts) < SELECTION_NOTICE_TTL_SECONDS
         }
         fresh: List[Dict[str, Any]] = []
@@ -47,7 +48,8 @@ class SelectionMixin:
                 continue
             sent[key] = now
             fresh.append(notice)
-        self.save_data(SELECTION_NOTICE_KEY, sent)
+        if fresh or len(sent) != len(previous):
+            self.save_data(SELECTION_NOTICE_KEY, sent)
         return fresh
 
     @staticmethod
@@ -164,6 +166,14 @@ class SelectionMixin:
             meta = ctx.meta_info
             episodes = set(meta.episode_list or []) if meta else set()
             season = (meta.begin_season or 1) if meta else 1
+            # 码率按原包估算，淘汰只看该候选实际可下载的集。不能用一个
+            # 只允许 E1 的整包淘汰唯一能补 E2 的包。空限制沿用宿主语义。
+            ranges = [set(eps) for eps in (
+                episodes, getattr(ctx, "selected_episodes", None), getattr(ctx, "allowed_episodes", None)
+            ) if eps]
+            effective = set.intersection(*ranges) if ranges else set()
+            if ranges and not effective:
+                continue
             bitrate = self._estimate_bitrate(ctx, episodes)
             if bitrate is None:
                 continue
@@ -175,7 +185,7 @@ class SelectionMixin:
             media_label = self._notify_media_label(ctx)
             version_label = self._notify_version_label(ctx)
             groups.setdefault(f"{group_key}|{coverage}", []).append(
-                (idx, episodes, bitrate, title, media_label, version_label)
+                (idx, effective, bitrate, title, media_label, version_label)
             )
         drop: Dict[int, Tuple[str, Dict[str, Any]]] = {}
         # 做种不足的候选不能淘汰别人：码率再高，下不动也没用

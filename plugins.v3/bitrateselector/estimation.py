@@ -79,7 +79,7 @@ class EstimationMixin:
         text = f"{getattr(torrent, 'title', '') or ''} {getattr(torrent, 'description', '') or ''}"
         best: Set[int] = set()
         for match in TITLE_EP_RANGE_RE.finditer(text):
-            start, end = int(match.group(1)), int(match.group(2))
+            start, end = int(match["start"]), int(match["end"])
             if 0 < start <= end <= 2000 and end - start + 1 > len(best):
                 best = set(range(start, end + 1))
         for match in TITLE_EP_TOTAL_RE.finditer(text):
@@ -108,6 +108,10 @@ class EstimationMixin:
                  完全无任何时长信息时返回 (None, "")。
         """
         tmdb = self._episode_runtimes(media, season)
+        # 已知集数且 TMDB 已经给全时长，无需逐候选扫描媒体目录。
+        # 整季包仍需合并两边集号，缺时长时也保留原有回退顺序。
+        if episodes and all(tmdb.get(ep, 0) > 0 for ep in episodes):
+            return {ep: int(tmdb[ep]) for ep in sorted(episodes)}, "measured"
         library = self._library_episode_minutes(media, season)
         if episodes:
             targets = set(episodes)
@@ -142,7 +146,7 @@ class EstimationMixin:
         year = getattr(media, "year", None)
         cache_key = (title, str(year or ""), int(season))
         cached = cache.get(cache_key)
-        if cached and time.time() - cached[0] < RUNTIME_CACHE_TTL_SECONDS:
+        if cached and self._duration_cache_valid(cached):
             return cached[1]
         minutes: Dict[int, int] = {}
         try:
@@ -150,7 +154,7 @@ class EstimationMixin:
             show_dir = self._find_show_dir(root, title, year) if title else None
             season_dir = self._find_season_dir(show_dir, season) if show_dir else None
             if season_dir is not None:
-                for info_path in season_dir.glob("*-mediainfo.json"):
+                for info_path in self._active_sidecars(season_dir):
                     episode = self._episode_from_filename(info_path.name)
                     if not episode:
                         continue
@@ -159,10 +163,28 @@ class EstimationMixin:
                         minutes[episode] = int(episode_minutes)
         except Exception as err:
             logger.warning(f"码率优选：读取库内单集时长失败：{err}")
-            return {}
-        if minutes:
-            cache[cache_key] = (time.time(), minutes)
+            minutes = {}
+        cache[cache_key] = (time.time(), minutes)
         return minutes
+
+    @staticmethod
+    def _active_sidecars(season_dir: Path) -> List[Path]:
+        """只用同目录仍有同名 STRM 或视频的元数据，不让换版残留参与估算。"""
+        suffix = "-mediainfo.json"
+        entries = list(season_dir.iterdir())
+        owners = {
+            path.stem for path in entries
+            if path.suffix.lower() in LIBRARY_EPISODE_EXTS + VIDEO_EXTS and path.is_file()
+        }
+        return sorted(
+            path for path in entries
+            if path.name.endswith(suffix) and path.name[:-len(suffix)] in owners
+        )
+
+    @staticmethod
+    def _duration_cache_valid(cached: Tuple[float, Dict[int, int]]) -> bool:
+        ttl = RUNTIME_CACHE_TTL_SECONDS if cached[1] else RUNTIME_MISS_TTL_SECONDS
+        return 0 <= time.time() - cached[0] < ttl
 
     @staticmethod
     def _mediainfo_runtime_minutes(path: Path) -> Optional[int]:
@@ -203,7 +225,7 @@ class EstimationMixin:
             self._runtime_cache = cache
         cache_key = (int(tmdbid), int(season))
         cached = cache.get(cache_key)
-        if cached and time.time() - cached[0] < RUNTIME_CACHE_TTL_SECONDS:
+        if cached and self._duration_cache_valid(cached):
             return cached[1]
         try:
             chain = getattr(self, "_tmdb_chain", None)
@@ -213,14 +235,13 @@ class EstimationMixin:
             episodes = chain.tmdb_episodes(tmdbid=int(tmdbid), season=int(season)) or []
         except Exception as err:
             logger.warning(f"码率优选：读取 TMDB 第 {season} 季时长失败：{err}")
-            return {}
+            episodes = []
         runtimes = {
             ep.episode_number: int(ep.runtime or 0)
             for ep in episodes
             if ep.episode_number and ep.runtime
         }
-        if runtimes:
-            cache[cache_key] = (time.time(), runtimes)
+        cache[cache_key] = (time.time(), runtimes)
         return runtimes
 
     @staticmethod

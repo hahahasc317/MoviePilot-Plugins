@@ -53,7 +53,7 @@ class BitrateSelector(
         "并支持每天定时巡检媒体库低码集、自动触发订阅搜索洗版。"
     )
     plugin_icon = ""
-    plugin_version = "1.8.1"
+    plugin_version = "1.8.2"
     plugin_label = "下载管理"
     plugin_author = "hahahasc317"
     plugin_config_prefix = "bitrateselector_"
@@ -542,6 +542,8 @@ class BitrateSelector(
         """停止插件后台服务并清理运行时缓存。"""
         self._remove_wash_patch()
         self._runtime_cache = {}
+        self._libdur_cache = {}
+        self._present_cache = {}
         self._tmdb_chain = None
 
     def get_service(self) -> List[Dict[str, Any]]:

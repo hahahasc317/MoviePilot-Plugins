@@ -337,6 +337,44 @@ def get_sha1(client: P115Client, finding: dict) -> Optional[str]:
     return sha1_from_logs(finding["fid"])
 
 
+def _verify_pair(listing: List[dict], finding: dict, clean: str,
+                 upload_sha: Optional[str] = None) -> Tuple[str, str]:
+    """在同一次列目录结果中核验源和目标，防止把已改名的正片当暂存对象删除。
+
+    missing 表示源有效、尚无正式对象，ready 表示两者独立且一致。
+    其余结果直接返回给扫描报告。
+    """
+    fid, size = finding["fid"], finding["size"]
+    if fid <= 0 or size <= 0:
+        return "manual", f"暂存对象缺少有效文件 ID 或大小: {finding['name']}"
+    sources = [i for i in listing if str(i.get("fid")) == str(fid)]
+    if (len(sources) != 1 or sources[0].get("n") != finding["name"]
+            or str(sources[0].get("s")) != str(size)):
+        return "manual", f"暂存对象已变化或无法确认，跳过处理: {finding['name']}"
+    source = sources[0]
+    if is_fresh({"mtime": _item_mtime(source)}):
+        return "fresh", f"暂存对象刚更新，等待下轮复查: {finding['name']}"
+    targets = [i for i in listing if i.get("n") == clean]
+    if len(targets) > 1:
+        return "manual", f"同名正式对象不唯一: {clean}"
+    target = targets[0] if targets else {}
+    hashes = {
+        str(value).upper()
+        for value in (finding.get("sha"), source.get("sha"), upload_sha, target.get("sha"))
+        if SHA_RE.fullmatch(str(value or ""))
+    }
+    if len(hashes) > 1:
+        return "manual", f"对象 SHA1 不一致，保留暂存文件: {clean}"
+    if not targets:
+        return "missing", clean
+    target_fid = str(target.get("fid") or "")
+    if not target_fid.isdecimal() or int(target_fid) in (0, fid):
+        return "manual", f"无法确认正式对象有独立文件 ID: {clean}"
+    if str(target.get("s")) != str(size):
+        return "manual", f"正式名已存在但大小不同，需人工核对: {clean}"
+    return "ready", clean
+
+
 def fix_one(client: P115Client, finding: dict) -> Tuple[str, str]:
     """修复单个残留对象，返回 (结果类别, 说明)。
 
@@ -356,19 +394,18 @@ def fix_one(client: P115Client, finding: dict) -> Tuple[str, str]:
         return "manual", f"无法推断正式名: {name}"
 
     try:
-        siblings = {item.get("n"): item for item in list_dir(client, finding["dir_cid"])}
+        listing = list_dir(client, finding["dir_cid"])
     except StageRateLimited:
         raise
     except Exception as err:
         return "failed", f"列目录失败: {err}"
 
-    existing = siblings.get(clean)
-    if existing is not None:
-        if int(existing.get("s") or 0) == finding["size"]:
-            pass  # 正式对象已在，只需清理垃圾对象
-        else:
-            return "manual", f"正式名已存在但大小不同，需人工核对: {clean}"
-    else:
+    state, detail = _verify_pair(listing, finding, clean)
+    if state not in ("ready", "missing"):
+        return state, detail
+    rebuilt = state == "missing"
+    sha1 = None
+    if rebuilt:
         sha1 = get_sha1(client, finding)
         if not sha1:
             return "manual", f"取不到 SHA1（日志可能已轮转）: {name}"
@@ -395,25 +432,26 @@ def fix_one(client: P115Client, finding: dict) -> Tuple[str, str]:
             return "failed", f"秒传异常 {clean}: {type(err).__name__}: {err}"
         if init.get("status") != 2:
             return "failed", f"秒传未成功 status={init.get('status')}: {clean}"
-        time.sleep(2)
-        try:
-            listing = list_dir(client, finding["dir_cid"])
-        except StageRateLimited:
-            raise
-        except Exception as err:
-            return "failed", f"复查列目录失败: {err}"
-        new_item = next((i for i in listing if i.get("n") == clean), None)
-        if not new_item or int(new_item.get("s") or 0) != finding["size"]:
-            return "failed", f"新对象复核失败: {clean}"
-
-    time.sleep(1)
+    # 等待网盘落地后再核验，不在核验与删除之间额外等待。
+    time.sleep(3 if rebuilt else 1)
+    try:
+        listing = list_dir(client, finding["dir_cid"])
+    except StageRateLimited:
+        raise
+    except Exception as err:
+        return "failed", f"复查列目录失败: {err}"
+    state, detail = _verify_pair(listing, finding, clean, sha1)
+    if state == "missing":
+        return "failed", f"正式对象复核失败: {clean}"
+    if state != "ready":
+        return state, detail
     try:
         del_resp = client.fs_delete({"fid": finding["fid"]})
     except Exception as err:
         return "failed", f"删除旧对象异常 {name}: {err}"
     if not del_resp.get("state"):
         return "failed", f"删除旧对象失败: {name}"
-    return ("dedup" if existing is not None else "fixed"), clean
+    return ("fixed" if rebuilt else "dedup"), clean
 
 
 def _sidecar_owner_stems(stem: str) -> Tuple[str, ...]:

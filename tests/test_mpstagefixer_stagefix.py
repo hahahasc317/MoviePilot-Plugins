@@ -7,6 +7,7 @@ import types
 import unittest
 import importlib.util
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 for name in ("p115client", "app", "app.sdk", "app.sdk.logging"):
     sys.modules.setdefault(name, types.ModuleType(name))
@@ -62,6 +63,60 @@ class FreshnessTest(unittest.TestCase):
         finding = {"name": "a.mkv**.mp-stage-ab", "mtime": int(time.time())}
         result, _ = stagefix.fix_one(None, finding)
         self.assertEqual(result, "fresh")
+
+
+class RepairIdentityTest(unittest.TestCase):
+    def setUp(self):
+        self.source = {"n": "a.mkv**.mp-stage-ab", "fid": "20", "s": "100", "sha": SHA}
+        self.target = {"n": "a.mkv", "fid": "21", "s": "100", "sha": SHA.upper()}
+        self.finding = stagefix._finding_from_item("a", 5, self.source)
+        self.client = Mock()
+        self.client.fs_delete.return_value = {"state": True}
+        self.client.download_url.return_value = "unused"
+        self.client.upload_file_init.return_value = {"status": 2}
+
+    def repair(self, *listings):
+        with patch.object(stagefix, "list_dir", side_effect=listings), \
+                patch.object(stagefix.time, "sleep"), patch.object(stagefix, "requests"):
+            return stagefix.fix_one(self.client, self.finding)[0]
+
+    def test_already_promoted_is_never_deleted_or_rebuilt(self):
+        promoted = dict(self.target, fid="20")
+        self.assertEqual(self.repair([promoted]), "manual")
+        self.client.fs_delete.assert_not_called()
+        self.client.upload_file_init.assert_not_called()
+
+    def test_equal_size_hash_conflict_or_ambiguous_target(self):
+        for targets in ([dict(self.target, sha="b" * 40)], [self.target, dict(self.target, fid=22)],
+                        [dict(self.target, fid="020")], [dict(self.target, fid=None)]):
+            with self.subTest(targets=targets):
+                self.assertEqual(self.repair([self.source, *targets]), "manual")
+        self.client.fs_delete.assert_not_called()
+        self.client.upload_file_init.assert_not_called()
+
+    def test_final_recheck_guards_both_objects(self):
+        first = [self.source, self.target]
+        for last, status in (([self.source], "failed"), ([self.target], "manual"),
+                             ([dict(self.source, n="changed"), self.target], "manual"),
+                             ([dict(self.source, tu=int(time.time())), self.target], "fresh"),
+                             ([self.source, dict(self.target, s=101)], "manual")):
+            with self.subTest(last=last):
+                self.assertEqual(self.repair(first, last), status)
+        self.client.fs_delete.assert_not_called()
+
+    def test_successful_upload_still_requires_an_independent_target(self):
+        self.assertEqual(self.repair([self.source], [dict(self.target, fid="20")]), "manual")
+        self.client.upload_file_init.assert_called_once()
+        self.client.fs_delete.assert_not_called()
+
+    def test_rebuild_and_dedup_delete_only_staging_fid(self):
+        pair = [self.source, self.target]
+        self.assertEqual(self.repair([self.source], pair), "fixed")
+        self.client.fs_delete.assert_called_once_with({"fid": 20})
+        self.client.reset_mock()
+        self.assertEqual(self.repair(pair, pair), "dedup")
+        self.client.upload_file_init.assert_not_called()
+        self.client.fs_delete.assert_called_once_with({"fid": 20})
 
 
 class OrphanSidecarTest(unittest.TestCase):

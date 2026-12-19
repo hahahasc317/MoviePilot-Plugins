@@ -1,5 +1,6 @@
 """码率优选：媒体库相关：库内播种、低码巡检、降级恢复与洗版毕业。"""
 
+from copy import deepcopy
 import inspect
 import json
 import os
@@ -34,8 +35,7 @@ class LibraryMixin:
             return {"success": False, "seeded": 0, "message": "播种进行中"}
         try:
             self._safe_repair_missing_records()
-            with self._baseline_lock:
-                return self.seed_baselines_from_library()
+            return self.seed_baselines_from_library()
         except Exception as err:
             logger.error(f"码率优选：库内基线播种失败：{err}")
             return {"success": False, "seeded": 0, "message": str(err)}
@@ -189,7 +189,7 @@ class LibraryMixin:
         """
         扫描媒体库最近更新的低码集。
 
-        :return: {剧目录路径: {"label": 目录名, "season": 季号,
+        :return: {季目录路径: {"label": 目录名, "season": 季号,
                  "eps": {集号: [各版本实测码率]}, "unknown": [(标签, 码率)]}}
         """
         result: Dict[str, Dict[str, Any]] = {}
@@ -228,7 +228,7 @@ class LibraryMixin:
             season_num = int(season_match.group(1)) if season_match else 1
             episode_number = self._episode_from_filename(info_path.name)
             entry = result.setdefault(
-                str(show_dir),
+                str(season_dir),
                 {"label": show_dir.name, "season": season_num, "eps": {}, "unknown": []},
             )
             rate = round(bitrate, 1)
@@ -279,7 +279,7 @@ class LibraryMixin:
             episodes_text = "、".join(label for label, _ in group["unknown"][:2])
         else:
             episodes_text = "未知集"
-        return f"{group.get('label', '未知剧集')}：{episodes_text}{range_text}"
+        return f"{group.get('label', '未知剧集')} S{group.get('season', 1):02d}：{episodes_text}{range_text}"
 
     @staticmethod
     def _plan_demotions(
@@ -304,16 +304,14 @@ class LibraryMixin:
             key = str(episode)
             priority = episode_priority.get(key)
             record = records.get(key) or {}
-            if priority is None:
+            # 本轮刚恢复的集在订阅快照中仍可能是 99，冷却记录优先于旧快照。
+            if priority is None or float(record.get("cooldown", 0) or 0) > now:
                 skipped.append(episode)
                 continue
             if priority < FULL_EPISODE_PRIORITY:
                 pending.append(episode)
                 continue
             if baselines.get(key) is None:
-                skipped.append(episode)
-                continue
-            if float(record.get("cooldown", 0) or 0) > now:
                 skipped.append(episode)
                 continue
             if len(demote) >= budget:
@@ -646,7 +644,7 @@ class LibraryMixin:
             triggered_labels.append(group["label"])
             washing = sorted(set(demote) | set(pending))
             triggered_rows.append(
-                f"· {group['label']}：{self._compress_episode_ranges(washing)} 待洗"
+                f"· {group['label']} S{season_num:02d}：{self._compress_episode_ranges(washing)} 待洗"
             )
             logger.info(f"码率优选：低码巡检触发订阅搜索洗版 sid={sid}（{group['label']}）")
         self.save_data(INSPECT_DEMOTIONS_KEY, demotions)
@@ -704,6 +702,10 @@ class LibraryMixin:
         """
         if not (self._enabled and self._wash_enabled):
             return {"success": False, "seeded": 0, "message": "插件或码率优先洗版未启用"}
+        # 整轮共用一份快照，先扫的剧集耗时较长时，后续订阅也能识别期间的新写入。
+        with self._baseline_lock:
+            live = self._baselines
+            snapshot = deepcopy(live)
         root = Path(self._library_root)
         if not root.is_dir():
             return {"success": False, "seeded": 0, "message": f"媒体库根目录不存在：{root}"}
@@ -724,14 +726,20 @@ class LibraryMixin:
         self._retire_budget = STALE_SIDECAR_MAX_PER_RUN
         self._retired_sidecars = []
         for subscribe in subscriptions:
-            seeded, corrected = self._seed_subscription_baseline(subscribe, root)
+            if self._baselines is not live:
+                break
+            seeded, corrected = self._seed_subscription_baseline(subscribe, root, (live, snapshot))
             if seeded < 0:
                 continue
             matched += 1
             changed += seeded
             corrected_total += corrected
-        if changed or corrected_total:
-            self.save_data(WASH_BASELINES_KEY, self._baselines)
+        # 与下载、入库事件串行保存最新值，不能把扫描前的旧快照整表写回。
+        with self._baseline_lock:
+            if self._baselines is not live:
+                return {"success": False, "seeded": 0, "message": "基线已重新加载，停止本轮播种"}
+            if changed or corrected_total:
+                self.save_data(WASH_BASELINES_KEY, live)
         logger.info(
             f"码率优选：库内基线播种完成，补种 {changed} 集、校正 {corrected_total} 集"
             f"（匹配 {matched}/{len(subscriptions)} 个订阅）"
@@ -744,7 +752,9 @@ class LibraryMixin:
             "total_subscriptions": len(subscriptions),
         }
 
-    def _seed_subscription_baseline(self, subscribe: Any, root: Path) -> Tuple[int, int]:
+    def _seed_subscription_baseline(
+        self, subscribe: Any, root: Path, scan: Optional[Tuple[dict, dict]] = None
+    ) -> Tuple[int, int]:
         """
         为单个洗版订阅按库内 mediainfo 播种或校正每集基线。
 
@@ -759,12 +769,6 @@ class LibraryMixin:
         name = str(getattr(subscribe, "name", "") or "")
         year = getattr(subscribe, "year", None)
         season = getattr(subscribe, "season", None) or 1
-        show_dir = self._find_show_dir(root, name, year)
-        if show_dir is None:
-            return -1, -1
-        season_dir = self._find_season_dir(show_dir, season)
-        if season_dir is None:
-            return -1, -1
         key = self._wash_media_key(
             source=getattr(subscribe, "media_source", None),
             media_id=getattr(subscribe, "media_id", None),
@@ -772,15 +776,26 @@ class LibraryMixin:
         )
         if not key:
             return -1, -1
-        entry = self._baselines.setdefault(key, {})
-        episode_map = entry.setdefault("episodes", {})
-        floor_map = entry.setdefault("ep_floors", {})
-        source_map = entry.setdefault("ep_sources", {})
-        actual_map = entry.get("ep_actual") or {}
+        if scan is None:
+            with self._baseline_lock:
+                live = self._baselines
+                before = deepcopy(live.get(key, {}))
+        else:
+            live, snapshot = scan
+            before = snapshot.setdefault(key, {})
+        show_dir = self._find_show_dir(root, name, year)
+        if show_dir is None:
+            return -1, -1
+        season_dir = self._find_season_dir(show_dir, season)
+        if season_dir is None:
+            return -1, -1
+        episode_map = before.setdefault("episodes", {})
+        floor_map = before.setdefault("ep_floors", {})
+        actual_map = before.get("ep_actual") or {}
         seeded = 0
         corrected = 0
         verified_fixed = 0
-        for info_path in sorted(season_dir.glob("*-mediainfo.json")):
+        for info_path in self._active_sidecars(season_dir):
             episode_number = self._episode_from_filename(info_path.name)
             if not episode_number:
                 continue
@@ -803,33 +818,45 @@ class LibraryMixin:
                 if actual is not None:
                     bitrate = actual
                     verified = True
-                    self._retire_stale_sidecar(info_path, sidecar, actual)
                 elif has_floor:
                     # 核实失败且有下限：不拿可能过期的边车覆盖，保留下限
                     continue
-            if existing is None:
-                episode_map[ep_key] = bitrate
-                source_map[ep_key] = "measured"
-                floor_map.pop(ep_key, None)
-                seeded += 1
-            elif self._baseline_diverged(existing, bitrate) or (
+            diverged = self._baseline_diverged(existing, bitrate)
+            update = existing is None or diverged or (
                 verified and abs(float(existing) - bitrate) > float(existing) * SEED_VERIFY_TOLERANCE
             ) or (
                 # 统一口径迁移：库内实测与基线差超 5% 时以库内为准；
                 # 已按入库文件实测记录的集不被可能过期的边车覆盖
                 ep_key not in actual_map
                 and abs(float(existing) - bitrate) > float(existing) * SEED_RECALIBRATE_TOLERANCE
-            ):
-                if verified and not self._baseline_diverged(existing, bitrate):
+            )
+            with self._baseline_lock:
+                if self._baselines is not live:
+                    break
+                entry = live.setdefault(key, {})
+                # 同集任一字段变动就保留并发写入，包括码率未变但刚入库的情况。
+                if any(
+                    entry.get(field, {}).get(ep_key) != before.get(field, {}).get(ep_key)
+                    for field in ("episodes", "ep_sources", "ep_floors", "ep_actual")
+                ):
+                    continue
+                if update:
+                    if existing is None:
+                        seeded += 1
+                    elif verified and not diverged:
+                        verified_fixed += 1
+                    else:
+                        corrected += 1
+                elif ep_key in floor_map:
                     verified_fixed += 1
-                else:
-                    corrected += 1
-                episode_map[ep_key] = bitrate
-                source_map[ep_key] = "measured"
-                floor_map.pop(ep_key, None)
-            elif ep_key in floor_map:
-                floor_map.pop(ep_key, None)
-                verified_fixed += 1
+                # 同集可能有多个版本，仅同步本轮自己的修改，后续仍按原顺序比较。
+                for target in (entry, before):
+                    if update:
+                        target.setdefault("episodes", {})[ep_key] = bitrate
+                        target.setdefault("ep_sources", {})[ep_key] = "measured"
+                    target.setdefault("ep_floors", {}).pop(ep_key, None)
+            if verified:
+                self._retire_stale_sidecar(info_path, sidecar, bitrate)
         if verified_fixed:
             logger.info(
                 f"码率优选：库内播种 {key} 按 strm 实际文件核实修正 {verified_fixed} 集基线"
