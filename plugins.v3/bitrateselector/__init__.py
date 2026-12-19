@@ -53,7 +53,7 @@ class BitrateSelector(
         "并支持每天定时巡检媒体库低码集、自动触发订阅搜索洗版。"
     )
     plugin_icon = ""
-    plugin_version = "1.8.2"
+    plugin_version = "1.8.3"
     plugin_label = "下载管理"
     plugin_author = "hahahasc317"
     plugin_config_prefix = "bitrateselector_"
@@ -77,7 +77,7 @@ class BitrateSelector(
     _baseline_lock = threading.RLock()
     # 播种互斥：同一时间只允许一个播种任务
     _seed_lock = threading.Lock()
-    # 手动巡检互斥
+    # 手动与定时巡检共用同一把锁
     _inspect_lock = threading.Lock()
     # 本次播种剩余的 strm 核实额度
     _seed_verify_budget = 0
@@ -241,8 +241,13 @@ class BitrateSelector(
             finally:
                 self._inspect_lock.release()
 
-        self.post_message(mtype=None, title="码率优选巡检", text="已开始巡检，完成后通知结果。")
-        threading.Thread(target=run, name="bitrateselector-inspect", daemon=True).start()
+        try:
+            self.post_message(mtype=None, title="码率优选巡检", text="已开始巡检，完成后通知结果。")
+            threading.Thread(target=run, name="bitrateselector-inspect", daemon=True).start()
+        except Exception:
+            # 尚未启动后台线程时，不能把后续定时任务永久锁住。
+            self._inspect_lock.release()
+            raise
 
     def get_api(self) -> List[Dict[str, Any]]:
         """返回插件 API 列表。"""
@@ -595,7 +600,7 @@ class BitrateSelector(
                     "id": "BitrateSelectorLowBitrateInspect",
                     "name": "低码巡检自动洗版",
                     "trigger": CronTrigger.from_crontab("30 10 * * *"),
-                    "func": self._safe_low_bitrate_inspect,
+                    "func": self._scheduled_low_bitrate_inspect,
                     "kwargs": {},
                 }
             )

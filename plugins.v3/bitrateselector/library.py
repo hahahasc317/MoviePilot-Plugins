@@ -1,10 +1,13 @@
 """码率优选：媒体库相关：库内播种、低码巡检、降级恢复与洗版毕业。"""
 
+from contextvars import ContextVar
 from copy import deepcopy
+import hashlib
 import inspect
 import json
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -23,6 +26,42 @@ from app.schemas.media import resolve_media_identity
 from app.schemas.types import MediaType
 
 from .constants import *  # noqa: F401,F403  pylint: disable=wildcard-import,unused-wildcard-import
+
+
+class _InspectSizes:
+    """仅在同一轮巡检的播种和低码扫描间复用成功的文件大小，不留存直链。"""
+
+    def __init__(self):
+        self.cache: Dict[Path, Tuple[tuple, int]] = {}
+        self.requests = self.reused = self.with_size = 0
+
+    @staticmethod
+    def signature(info: Path, strm: Path) -> Optional[tuple]:
+        try:
+            files = (info.lstat(), strm.lstat())
+        except OSError:
+            return None
+        if any(not stat.S_ISREG(s.st_mode) or s.st_size <= 0 for s in files):
+            return None
+        return tuple((s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns) for s in files)
+
+    @staticmethod
+    def complete(response, length: Optional[str]) -> bool:
+        """仅接受明确成功且返回单一完整长度的响应，不改变原有单次取值规则。"""
+        headers = response.headers
+        mime = str(headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        return (
+            getattr(response, "status", None) == 200
+            and re.fullmatch(r"[0-9]+", str(length or "")) is not None
+            and (not hasattr(headers, "get_all") or len(headers.get_all("Content-Length", [])) == 1)
+            and not headers.get("Content-Range")
+            and not headers.get("Transfer-Encoding")
+            and str(headers.get("Content-Encoding") or "identity").lower() == "identity"
+            and (not mime or mime.startswith("video/") or mime in ("application/octet-stream", "binary/octet-stream"))
+        )
+
+
+_inspect_sizes: ContextVar[Optional[_InspectSizes]] = ContextVar("bitrateselector_inspect_sizes", default=None)
 
 
 class LibraryMixin:
@@ -132,6 +171,16 @@ class LibraryMixin:
                 ),
             )
         return {"success": True, "repaired": total_repaired}
+
+    def _scheduled_low_bitrate_inspect(self) -> Dict[str, Any]:
+        """手动巡检已占用时跳过定时轮次，避免同时降级和重复触发同一订阅。"""
+        if not self._inspect_lock.acquire(blocking=False):
+            logger.info("码率优选：已有低码巡检在运行，跳过本轮定时巡检")
+            return {"success": False, "low": 0, "triggered": [], "message": "巡检进行中"}
+        try:
+            return self._safe_low_bitrate_inspect()
+        finally:
+            self._inspect_lock.release()
 
     def _safe_low_bitrate_inspect(self) -> Dict[str, Any]:
         """执行低码巡检并吞掉异常，返回结果摘要。"""
@@ -567,12 +616,22 @@ class LibraryMixin:
         by_sid = {str(getattr(sub, "id", "")): sub for sub in all_tv}
         demotions: Dict[str, Any] = self.get_data(INSPECT_DEMOTIONS_KEY) or {}
         restored_rows = self._restore_expired_demotions(by_sid, demotions, now)
-        if self._wash_enabled:
-            self._safe_seed_baselines()
-        cutoff = now - max(1, self._inspect_days) * 86400
-        self._retire_budget = STALE_SIDECAR_MAX_PER_RUN
-        self._retired_sidecars = []
-        low_groups = self._scan_low_bitrate_items(cutoff)
+        sizes = _InspectSizes()
+        token = _inspect_sizes.set(sizes)
+        try:
+            if self._wash_enabled:
+                self._safe_seed_baselines()
+            cutoff = now - max(1, self._inspect_days) * 86400
+            self._retire_budget = STALE_SIDECAR_MAX_PER_RUN
+            self._retired_sidecars = []
+            low_groups = self._scan_low_bitrate_items(cutoff)
+        finally:
+            _inspect_sizes.reset(token)
+            sizes.cache.clear()
+            logger.info(
+                f"码率优选：本轮巡检 STRM 大小核实，发起 {sizes.requests} 次，"
+                f"取得正数大小 {sizes.with_size} 次，复用 {sizes.reused} 次"
+            )
         if not low_groups and not restored_rows:
             self.save_data(INSPECT_DEMOTIONS_KEY, demotions)
             logger.info("码率优选：低码巡检完成，最近更新条目均高于门槛")
@@ -995,21 +1054,39 @@ class LibraryMixin:
         strm_path = info_path.with_name(
             info_path.name[: -len("-mediainfo.json")] + ".strm"
         )
+        sizes = _inspect_sizes.get()
+        previous = sizes.cache.pop(info_path, None) if sizes else None
+        before = sizes.signature(info_path, strm_path) if sizes else None
         try:
-            url = strm_path.read_text(encoding="utf-8").strip()
+            raw = strm_path.read_bytes()
+            url = raw.decode("utf-8").strip()
         except OSError:
             return False, None
         if not url:
             return True, None
+        key = None
+        if sizes and before and before == sizes.signature(info_path, strm_path):
+            key = (before, hashlib.sha256(raw).digest())
+            if previous and previous[0] == key:
+                sizes.cache[info_path] = previous
+                sizes.reused += 1
+                return True, previous[1]
         try:
             request = urllib.request.Request(url, method="HEAD")
+            if sizes:
+                sizes.requests += 1
             with urllib.request.urlopen(request, timeout=8) as response:
                 length = response.headers.get("Content-Length")
-            return True, int(length) if length else None
+                size = int(length) if length else None
+                reusable = bool(sizes and key and size and size > 0 and sizes.complete(response, length))
+            if sizes and size and size > 0:
+                sizes.with_size += 1
+                if (reusable and len(sizes.cache) < SEED_VERIFY_MAX_PER_RUN
+                        and before == sizes.signature(info_path, strm_path)):
+                    sizes.cache[info_path] = (key, size)
+            return True, size
         except Exception as err:
-            logger.debug(
-                f"码率优选：strm 实际大小获取失败（{strm_path.name}）：{err}"
-            )
+            logger.debug(f"码率优选：STRM 大小获取失败（{type(err).__name__}）")
             return True, None
 
     def _retire_stale_sidecar(self, info_path: Path, sidecar_mbps: float, actual_mbps: float) -> bool:
@@ -1060,6 +1137,9 @@ class LibraryMixin:
         runtime = self._mediainfo_runtime_seconds(info_path)
         time.sleep(SEED_VERIFY_INTERVAL_SECONDS)
         if not size or not runtime:
+            sizes = _inspect_sizes.get()
+            if sizes:
+                sizes.cache.pop(info_path, None)
             return None, "failed"
         return round(size * 8 / runtime / 1_000_000, 2), "ok"
 

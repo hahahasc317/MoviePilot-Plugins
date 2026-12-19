@@ -1,13 +1,16 @@
 """码率优选 v1.4 补丁与巡检规划单测（宿主模块以桩替代）：python3 -m unittest discover tests"""
 import enum
 import importlib.util
+import json
 import os
 import sys
+import tempfile
 import time
 import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import MagicMock, Mock, patch
 
 
 def _stub(name, **attrs):
@@ -316,6 +319,152 @@ class InspectCommandTest(unittest.TestCase):
         self.assertEqual(plugin.messages, [])
         plugin.on_plugin_action(NS(event_data={"action": "bitrate_inspect"}))
         self.assertIn("未启用", plugin.messages[-1]["text"])
+
+    def test_manual_and_scheduled_are_mutually_exclusive(self):
+        plugin = make_plugin(_inspect_enabled=True)
+        scheduled = next(job["func"] for job in plugin.get_service()
+                         if job["id"] == "BitrateSelectorLowBitrateInspect")
+        event = NS(event_data={"action": "bitrate_inspect"})
+        plugin._safe_low_bitrate_inspect = Mock(return_value={"success": True, "low": 0})
+        with patch.object(bs.threading, "Thread") as thread:
+            plugin.on_plugin_action(event)
+            try:
+                self.assertFalse(scheduled()["success"])
+                plugin._safe_low_bitrate_inspect.assert_not_called()
+            finally:
+                thread.call_args.kwargs["target"]()
+            plugin._safe_low_bitrate_inspect.assert_called_once()
+            thread.reset_mock()
+            plugin._safe_low_bitrate_inspect.side_effect = lambda: plugin.on_plugin_action(event)
+            scheduled()
+            thread.assert_not_called()
+            self.assertIn("已有巡检", plugin.messages[-1]["text"])
+        self.assertFalse(plugin._inspect_lock.locked())
+
+    def test_failed_thread_start_and_failed_schedule_release_lock(self):
+        plugin = make_plugin(_inspect_enabled=True)
+        with patch.object(bs.threading, "Thread") as thread:
+            thread.return_value.start.side_effect = RuntimeError("start")
+            with self.assertRaises(RuntimeError):
+                plugin.on_plugin_action(NS(event_data={"action": "bitrate_inspect"}))
+        self.assertFalse(plugin._inspect_lock.locked())
+        plugin._safe_low_bitrate_inspect = Mock(side_effect=RuntimeError("job"))
+        with self.assertRaises(RuntimeError):
+            plugin._scheduled_low_bitrate_inspect()
+        self.assertFalse(plugin._inspect_lock.locked())
+
+
+class InspectSizeCacheTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name) / "玫瑰战争 (2026)" / "Season 1"
+        folder.mkdir(parents=True)
+        self.info = folder / "S01E01-mediainfo.json"
+        self.strm = folder / "S01E01.strm"
+        self.info.write_text(json.dumps([{"MediaSourceInfo": {
+            "RunTimeTicks": 2700 * 10_000_000, "Size": 1700000000}}]))
+        self.strm.write_text("http://example.invalid/1")
+        self.plugin = make_plugin(_inspect_enabled=True, _library_root=tmp.name)
+        self.plugin._safe_repair_missing_records = Mock()
+        self.plugin._write_episode_priority = Mock()
+        self.search = Mock()
+        for name, obj in (("SubscribeOper", lambda: NS(list=lambda: [make_subscribe()])),
+                          ("SubscribeChain", lambda: NS(search=self.search)),
+                          ("SEED_VERIFY_INTERVAL_SECONDS", 0)):
+            change = patch.object(bs_library, name, obj)
+            change.start()
+            self.addCleanup(change.stop)
+        opener = patch.object(bs_library.urllib.request, "urlopen", return_value=self.response())
+        self.http = opener.start()
+        self.addCleanup(opener.stop)
+
+    @staticmethod
+    def response(length="1700000000", status=200, **extra):
+        headers = {"Content-Length": length, **extra}
+        result = MagicMock()
+        result.__enter__.return_value = NS(status=status, headers=headers)
+        return result
+
+    def test_success_reused_only_within_round_preserves_budget_and_decisions(self):
+        with patch.object(bs_library.logger, "info") as log:
+            result = self.plugin._scheduled_low_bitrate_inspect()
+        self.assertEqual((result["low"], self.search.call_count), (1, 1))
+        self.plugin._write_episode_priority.assert_called_once_with("124", {"1": 99})
+        self.assertEqual(self.plugin._seed_verify_budget, bs.SEED_VERIFY_MAX_PER_RUN - 1)
+        self.assertEqual(self.http.call_count, 1)
+        self.assertEqual(self.http.call_args.args[0].get_method(), "HEAD")
+        self.assertIn("复用 1 次", str(log.call_args_list))
+        self.assertNotIn("example.invalid", str(log.call_args_list))
+        self.assertIsNone(bs_library._inspect_sizes.get())
+        self.plugin._scheduled_low_bitrate_inspect()
+        self.assertEqual(self.http.call_count, 2)
+        self.plugin._safe_seed_baselines()
+        self.assertEqual(self.http.call_count, 3)
+
+    def test_failed_head_retried_and_low_sidecar_fallback_preserved(self):
+        self.http.side_effect = OSError("unavailable")
+        result = self.plugin._scheduled_low_bitrate_inspect()
+        self.assertEqual(self.http.call_count, 2)
+        self.assertEqual((result["low"], self.search.call_count), (1, 1))
+        self.plugin._write_episode_priority.assert_called_once_with("124", {"1": 99})
+
+    def test_incomplete_or_ambiguous_response_never_cached(self):
+        for response in (self.response(None), self.response("unknown"), self.response("0"),
+                         self.response("-1"), self.response(status=206),
+                         self.response(**{"Content-Range": "bytes 0-99/1000"}),
+                         self.response(**{"Content-Type": "text/html; charset=utf-8"}),
+                         self.response(**{"Content-Type": "application/json"}),
+                         self.response(**{"Transfer-Encoding": "chunked"})):
+            with self.subTest(response=response):
+                self.http.reset_mock()
+                self.http.side_effect = [response, self.response()]
+                self.plugin._scheduled_low_bitrate_inspect()
+                self.assertEqual(self.http.call_count, 2)
+
+    def test_missing_runtime_never_reuses_unverified_size(self):
+        self.info.write_text(json.dumps([{"MediaSourceInfo": {"Bitrate": 4500000}}]))
+        self.plugin._scheduled_low_bitrate_inspect()
+        self.assertEqual(self.http.call_count, 2)
+
+    def test_distinct_files_with_identical_strm_content_are_checked_separately(self):
+        (self.info.parent / "S01E02-mediainfo.json").write_bytes(self.info.read_bytes())
+        (self.info.parent / "S01E02.strm").write_bytes(self.strm.read_bytes())
+        self.plugin._scheduled_low_bitrate_inspect()
+        self.assertEqual(self.http.call_count, 2)
+        self.assertEqual(self.plugin._seed_verify_budget, bs.SEED_VERIFY_MAX_PER_RUN - 2)
+
+    def test_file_changed_during_request_not_cached(self):
+        for path in (self.info, self.strm):
+            with self.subTest(name=path.name):
+                def change(*args, **kwargs):
+                    path.write_bytes(path.read_bytes())
+                    os.utime(path, (time.time() - 120, time.time() - 120))
+                    return self.response()
+
+                self.http.reset_mock()
+                self.http.side_effect = change
+                self.plugin._scheduled_low_bitrate_inspect()
+                self.assertEqual(self.http.call_count, 2)
+
+    def test_content_change_invalidates_even_with_identical_reported_stat(self):
+        scan = self.plugin._scan_low_bitrate_items
+
+        def change_then_scan(cutoff):
+            self.strm.write_text("http://example.invalid/2")
+            return scan(cutoff)
+
+        self.plugin._scan_low_bitrate_items = change_then_scan
+        with patch.object(bs_library._InspectSizes, "signature", return_value=("unchanged",)):
+            self.plugin._scheduled_low_bitrate_inspect()
+        self.assertEqual(self.http.call_count, 2)
+        self.assertEqual(self.http.call_args.args[0].full_url, "http://example.invalid/2")
+
+    def test_exception_resets_round(self):
+        self.plugin._scan_low_bitrate_items = Mock(side_effect=RuntimeError("interrupted"))
+        self.assertFalse(self.plugin._scheduled_low_bitrate_inspect()["success"])
+        self.assertIsNone(bs_library._inspect_sizes.get())
+        self.assertFalse(self.plugin._inspect_lock.locked())
 
 
 class SeedVerifyTest(unittest.TestCase):
