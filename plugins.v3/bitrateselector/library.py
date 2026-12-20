@@ -645,6 +645,25 @@ class LibraryMixin:
             )
         return {"success": True, "graduated": total}
 
+    def _inspect_groups(self, groups, subscriptions):
+        """有多个目录匹配同一订阅时，先合并本轮涉及的集号，再一次性降级和搜索。"""
+        merged = {}
+        for group in groups:
+            sub = self._match_subscribe_id(group["label"], group.get("season", 1),
+                                           subscriptions, group.get("identity"))
+            sid = getattr(sub, "id", None)
+            if not self._inspect_spacing or not sid:
+                yield group, sub
+                continue
+            if sid not in merged:
+                merged[sid] = (deepcopy(group), sub)
+                continue
+            item = merged[sid][0]
+            for ep, rates in group.get("eps", {}).items():
+                item.setdefault("eps", {}).setdefault(ep, []).extend(rates)
+            item.setdefault("unknown", []).extend(group.get("unknown", []))
+        yield from merged.values()
+
     def _low_bitrate_inspect(self) -> Dict[str, Any]:
         """
         巡检媒体库低码集，让在订洗版订阅重新搜索这些集。
@@ -657,6 +676,9 @@ class LibraryMixin:
         """
         if not (self._enabled and self._inspect_enabled):
             return {"success": False, "low": 0, "triggered": [], "message": "插件或低码巡检未启用"}
+        stop = self._inspect_stop
+        spacing = self._inspect_spacing
+        last_request = None
         now = time.time()
         all_tv = [
             subscribe
@@ -695,10 +717,11 @@ class LibraryMixin:
         not_wash_rows: List[str] = []
         unmatched_rows: List[str] = []
         failed_rows: List[str] = []
-        for group in low_groups.values():
+        for group, subscribe in self._inspect_groups(low_groups.values(), all_tv):
+            if stop and stop.is_set():
+                break
             season_num = group.get("season", 1)
             summary = self._low_bitrate_group_summary(group)
-            subscribe = self._match_subscribe_id(group["label"], season_num, all_tv, group.get("identity"))
             if subscribe is None:
                 unmatched_rows.append(f"· {summary}")
                 continue
@@ -716,6 +739,12 @@ class LibraryMixin:
             demote, pending, skipped = self._plan_demotions(
                 priority_map, list(group.get("eps", {}).keys()), baselines, records, now, budget
             )
+            # 先等再写入降级。插件重载打断等待时，不留下未触发搜索的新降级。
+            throttled = not demote and now - float(triggers.get(sid, 0)) < INSPECT_THROTTLE_SECONDS
+            if (demote or pending) and not throttled and spacing and stop and last_request is not None:
+                remaining = last_request + spacing - time.monotonic()
+                if remaining > 0 and stop.wait(remaining):
+                    break
             if demote:
                 for episode in demote:
                     priority_map[str(episode)] = DEMOTED_EPISODE_PRIORITY
@@ -740,9 +769,12 @@ class LibraryMixin:
                 reason = self._idle_reason(priority_map, skipped, baselines, records, now)
                 idle_rows.append(f"· {summary}（{reason}）")
                 continue
-            if not demote and now - float(triggers.get(sid, 0)) < INSPECT_THROTTLE_SECONDS:
+            if throttled:
                 throttled_rows.append(f"· {summary}")
                 continue
+            if stop and stop.is_set():
+                break
+            last_request = time.monotonic()
             try:
                 SubscribeChain().search(sid=int(sid), manual=True)
             except Exception as err:

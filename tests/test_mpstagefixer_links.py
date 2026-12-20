@@ -90,7 +90,25 @@ class LinkReviewTest(unittest.TestCase):
     def test_iso_double_suffix(self):
         self.src.rename(self.root / "Series S01E01.iso.strm")
         self.ids[self.old] = 2
-        self.assertEqual(self.review([dict(self.video, n="Series S01E01.iso")])["matched"], 1)
+        data = self.review([dict(self.video, n="Series S01E01.iso")])
+        self.assertEqual((data["matched"], data["unlinked"]), (1, 0))
+
+    def test_reverse_inventory_requires_stable_uncovered_id_and_counts_iso_once(self):
+        self.ids[self.old] = 2
+        self.ids.update({"c" * 17: 3, "d" * 17: 4})
+        data = self.review([dict(self.video, n="different.mkv"),
+                            dict(self.video, n="Missing.iso", fid="3", pc="c" * 17),
+                            dict(self.video, n="Fresh.mkv", fid="4", pc="d" * 17, tu=int(time.time()))])
+        self.assertEqual(data["unlinked"], 1)
+        self.assertEqual(data["unlinked_samples"], ["Missing.strm"])
+        self.assertIn("未见同路径", links.summary(data))
+        self.lookup.assert_not_called()
+
+    def test_unreadable_existing_link_is_not_also_reported_missing(self):
+        self.src.write_text("unknown")
+        data = self.review()
+        self.assertEqual((data["unmatched"], data["unlinked"]), (1, 0))
+        self.lookup.assert_not_called()
 
     def test_unsupported_or_malicious_url(self):
         for data in [self.raw.replace(b"example.invalid", b"example.invalid.attacker.invalid"),

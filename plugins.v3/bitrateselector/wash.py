@@ -23,6 +23,7 @@ from app.schemas.types import MediaType
 
 from .constants import *  # noqa: F401,F403  pylint: disable=wildcard-import,unused-wildcard-import
 from .samepack import already_imported
+from . import decision, duplicates
 
 
 class WashMixin:
@@ -67,6 +68,7 @@ class WashMixin:
         """
         if getattr(subscribe, "type", None) != MediaType.TV.value or original is None:
             return original(subscribe, context, priority)
+        self._log_decision(subscribe, lambda: self._conflict_message(subscribe, context))
         margin = max(0, int(self._margin_percent)) / 100.0
         if subscription_priority.is_full_best_version_enabled(subscribe):
             candidate_mbps, candidate_source = self._estimate_bitrate_ex(context, set())
@@ -85,6 +87,12 @@ class WashMixin:
             effective_margin = margin * 2 if candidate_source != baseline_source else margin
             floor = self._floor_value(baseline_entry.get("full_floor"))
             effective_baseline = max(float(baseline), floor) if floor else float(baseline)
+            self._log_decision(subscribe, lambda: (
+                f"整季候选 {candidate_mbps:.2f} Mbps，基线 {effective_baseline:.2f} Mbps，"
+                f"要求超过 {effective_margin:.0%}，"
+                + ("达到提升要求" if candidate_mbps > effective_baseline * (1 + effective_margin)
+                   else "未达到提升要求")
+            ))
             if candidate_mbps > effective_baseline * (1 + effective_margin):
                 low = self._low_seeders(context)
                 if low is not None:
@@ -102,7 +110,7 @@ class WashMixin:
                 return True
             logger.debug(
                 f"码率优选：全集洗版候选 {candidate_mbps:.1f}Mbps 未超基线 "
-                f"{effective_baseline:.1f}Mbps（需 +{margin:.0%}），拒绝"
+                f"{effective_baseline:.1f}Mbps（需 +{effective_margin:.0%}），拒绝"
             )
             return False
         interested = self._wash_interested_episodes(subscribe, context, margin)
@@ -112,6 +120,22 @@ class WashMixin:
             return False
         context.allowed_episodes = set(interested)
         return True
+
+    def _log_decision(self, subscribe, render):
+        audit = self._decisions
+        if audit is not None:
+            try:
+                message = render()
+                if message:
+                    audit.record(subscribe, message)
+            except Exception:
+                # 诊断字段异常不能触发外层优先级回退。
+                logger.debug("码率优选：本次候选缺少诊断数据")
+
+    @staticmethod
+    def _conflict_message(subscribe, context):
+        reasons = decision.identity_alerts(subscribe, context)
+        return ("疑似同名冲突，仅提示。" + "、".join(reasons)) if reasons else ""
 
     def _wash_interested_episodes(
         self, subscribe: Any, context: Any, margin: float
@@ -275,6 +299,7 @@ class WashMixin:
             washable_eps = list(interested)
             interested = sorted(set(interested) | set(pending_new))
         low = self._low_seeders(context)
+        seed_blocked = set(washable_eps) if low is not None else set()
         if low is not None and washable_eps:
             logger.info(
                 f"码率优选：候选做种仅 {low} 人，低于 {self._min_seeders} 人，"
@@ -293,6 +318,28 @@ class WashMixin:
             logger.info(
                 f"码率优选：同一资源已入库，跳过重复洗版 {self._compress_episode_ranges(sorted(repeated))}"
             )
+        # 对未被原规则覆盖的候选，只检查本轮确实达到提升要求且已有下载记录的集。
+        probe = self._duplicate_probe
+        eligible = downloaded.intersection(washable_eps)
+        if probe and eligible:
+            verified, reason = duplicates.check(probe, subscribe, context, eligible, self._library_root)
+            skipped = verified.intersection(eligible) if self._skip_verified_duplicates else set()
+            self._log_decision(subscribe, lambda: (
+                f"重复选集核对 {self._compress_episode_ranges(sorted(eligible))}。{reason}。"
+                + ("跳过已核实集" if skipped else "保留原判定")
+            ))
+            if skipped:
+                repeated.update(skipped)
+                washable_eps = [ep for ep in washable_eps if ep not in skipped]
+                interested = sorted(set(washable_eps) | set(pending_new))
+                logger.info(
+                    f"码率优选：下载器已核实重复选集，跳过 {self._compress_episode_ranges(sorted(skipped))}"
+                )
+        self._log_decision(subscribe, lambda: decision.describe(
+            target_episodes.intersection(map(int, selected_episodes)) if selected_episodes else target_episodes,
+            set(washable_eps), set(pending_new), repeated, set(floor_blocked), seed_blocked, episode_baselines,
+            baseline_sources, candidate_mbps, candidate_source, margin,
+        ))
         self._mark_wash_candidate(context, washable_eps)
         if interested:
             episode_range = (

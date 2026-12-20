@@ -1,5 +1,6 @@
 import hashlib
 import threading
+import time
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -13,6 +14,12 @@ from app.schemas.types import EventType
 DEFAULT_CRON = "15 */6 * * *"
 REPORT_KEY = "last_report"
 REVIEW_KEY = "last_review_report"
+COMPLETION_KEY = "last_completion_report"
+COMPLETION_STATE = "completion_observations"
+COMPLETION_START = "completion_started_at"
+COMPLETION_LOCK = threading.Lock()
+DAILY_KEY = "daily_health_report"
+DAILY_LOCK = threading.Lock()
 DEFAULT_REVIEW_CRON = "*/30 * * * *"
 QUICK_DELAY_SECONDS = 420  # 须大于 stagefix.STAGE_MIN_AGE，否则定向复查会把新残留当新鲜对象跳过
 # 扫描锁被占用时定向复查的重排间隔与最多重排次数
@@ -34,7 +41,7 @@ class MPStageFixer(_PluginBase):
         "定时全量扫描并核验整理待复核任务。可选隔离已核实重复的单集 NFO、JPG 和 PNG，支持手动恢复。"
     )
     plugin_icon = ""
-    plugin_version = "1.4.0"
+    plugin_version = "1.5.0"
     plugin_author = "hahahasc317"
     plugin_config_prefix = "mpstagefixer_"
     plugin_order = 15
@@ -45,6 +52,9 @@ class MPStageFixer(_PluginBase):
     _notify = True
     _orphan_clean = True
     _link_review = False
+    _completion_review = False
+    _completion_manual = ""
+    _daily_report = False
     _sweep_cron = DEFAULT_CRON
     _max_dirs = 3000
     _review_enabled = True
@@ -107,6 +117,16 @@ class MPStageFixer(_PluginBase):
         self._notify = bool(config.get("notify", True))
         self._orphan_clean = bool(config.get("orphan_clean", True))
         self._link_review = config.get("link_review") is True
+        self._completion_review = config.get("completion_review") is True
+        self._completion_manual = str(config.get("completion_manual") or "")
+        self._activation = int(time.time())
+        if self._enabled and self._completion_review:
+            try:
+                if not self.get_data(COMPLETION_START):
+                    self.save_data(COMPLETION_START, {"at": self._activation})
+            except Exception:
+                logger.warning("MPStageFixer：启用时间暂未记录，首次对账时重试")
+        self._daily_report = config.get("daily_report") is True
         cron_text = str(config.get("sweep_cron") or "").strip()
         self._sweep_cron = cron_text or DEFAULT_CRON
         try:
@@ -195,7 +215,7 @@ class MPStageFixer(_PluginBase):
                                         "component": "VSwitch",
                                         "props": {
                                             "model": "notify",
-                                            "label": "修复结果发送通知",
+                                            "label": "发送修复、对账及已启用的日报通知",
                                         },
                                     }
                                 ],
@@ -209,6 +229,47 @@ class MPStageFixer(_PluginBase):
                                         "model": "link_review",
                                         "label": "全量扫描时复核 115 播放链接",
                                         "hint": "复用网盘目录，按文件编号对照 STRM。仅验证已稳定一天的少量差异，报告失效链接，不自动改写。",
+                                        "persistentHint": True,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [{
+                                    "component": "VSwitch",
+                                    "props": {
+                                        "model": "daily_report",
+                                        "label": "每日 20:45 汇总近 24 小时下载、整理、站点异常与主库变化",
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [{
+                                    "component": "VSwitch",
+                                    "props": {
+                                        "model": "completion_review",
+                                        "label": "下载完成后只读核对入库情况",
+                                        "hint": (
+                                            "每 15 分钟检查近 7 天已完成的订阅。满 30 分钟初查，满 60 分钟复查仍有问题时合并提醒。"
+                                            "核对已选视频、整理回执、115 索引、STRM、Emby 和分集资料。"
+                                            "启用前完成的任务仅汇总，另行登记的任务除外。适用单个 qB 和 Emby、默认 115 路径。"
+                                        ),
+                                        "persistentHint": True,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "completion_manual",
+                                        "label": "另行核对的手动补集任务（可留空）",
+                                        "hint": "填写 qB 完整的 40 位任务哈希，以逗号分隔，最多 20 个。未登记的手动任务不接管。",
                                         "persistentHint": True,
                                     },
                                 }],
@@ -297,6 +358,9 @@ class MPStageFixer(_PluginBase):
             "notify": True,
             "orphan_clean": True,
             "link_review": False,
+            "completion_review": False,
+            "completion_manual": "",
+            "daily_report": False,
             "sweep_cron": DEFAULT_CRON,
             "max_dirs": 3000,
             "review_enabled": True,
@@ -307,6 +371,23 @@ class MPStageFixer(_PluginBase):
         """返回插件详情页面（最近扫描修复与待复核判定报告）。"""
         content = self._scan_page_content()
         content.extend(self._review_page_content())
+        if self._daily_report:
+            last = self.get_data(DAILY_KEY) or {}
+            if last.get("summary"):
+                content.append({"component": "VAlert", "props": {
+                    "type": "info", "title": "MoviePilot 每日运行报告", "text": last["summary"],
+                }})
+        if self._completion_review:
+            report = self.get_data(COMPLETION_KEY) or {}
+            if report:
+                content.append({
+                    "component": "VAlert",
+                    "props": {
+                        "type": "warning" if report.get("alerts") or report.get("incomplete") else "info",
+                        "title": "下载完成后对账（只读）",
+                        "text": self._completion_summary(report),
+                    },
+                })
         return content
 
     @staticmethod
@@ -436,7 +517,83 @@ class MPStageFixer(_PluginBase):
                     "kwargs": {},
                 }
             )
+        if self._completion_review:
+            services.append({
+                "id": "MPStageFixerCompletion",
+                "name": "下载完成后只读核对入库",
+                "trigger": CronTrigger.from_crontab("7,22,37,52 * * * *"),
+                "func": self._safe_completion,
+                "kwargs": {},
+            })
+        if self._daily_report:
+            services.append({
+                "id": "MPStageFixerHealth",
+                "name": "MoviePilot 每日运行报告",
+                "trigger": CronTrigger.from_crontab("45 20 * * *"),
+                "func": self._safe_health,
+                "kwargs": {},
+            })
         return services
+
+    def _safe_health(self):
+        if not (self._enabled and self._daily_report) or not DAILY_LOCK.acquire(blocking=False):
+            return
+        try:
+            from pathlib import Path
+            from . import daily
+            old = self.get_data(DAILY_KEY) or {}
+            if old.get("time", "")[:10] == self._now()[:10]:
+                return
+            row = daily.collect(Path("/config/user.db"))
+            sweep = self.get_data("last_full_summary") or self.get_data(REPORT_KEY) or {}
+            current = self.get_data(COMPLETION_KEY) if self._completion_review else {}
+            row["summary"] = daily.summary(row, old, sweep, current or {})
+            self.save_data(DAILY_KEY, row)
+            if self._notify:
+                self.post_message(mtype=None, title="MoviePilot 每日运行报告", text=row["summary"])
+        except Exception as err:
+            logger.warning(f"MPStageFixer：日报未完成（{type(err).__name__}）")
+        finally:
+            DAILY_LOCK.release()
+
+    @staticmethod
+    def _completion_summary(report):
+        lines = [
+            f"{report.get('time', '')}　新核或复查 {report.get('checked', 0)} 个任务"
+            f"（{report.get('files', 0)} 个文件），资料待核 {report.get('metadata', 0)} 个。",
+            f"待复查 {report.get('waiting', 0)}，近 7 天提醒 {report.get('alerts', 0)}，"
+            f"本轮解除 {report.get('cleared', 0)}，排队 {report.get('pending', 0)}，"
+            f"证据不足或服务未就绪 {report.get('incomplete', 0)}。",
+            f"启用前完成的任务已汇总 {report.get('historical', 0)} 个，"
+            f"其中 {report.get('historical_issues', 0)} 个文件存在待核项，仅统计。",
+        ]
+        return "\n".join(lines + report.get("details", [])[:10])
+
+    def _safe_completion(self):
+        if not (self._enabled and self._completion_review) or not COMPLETION_LOCK.acquire(blocking=False):
+            return
+        try:
+            from . import completion
+
+            previous = self.get_data(COMPLETION_STATE) or {}
+            activation = self.get_data(COMPLETION_START) or {}
+            if not activation.get("at"):
+                activation = {"at": self._activation}
+                self.save_data(COMPLETION_START, activation)
+            state, report, notices = completion.run(previous, self._completion_manual, activation["at"])
+            report["time"] = self._now()
+            self.save_data(COMPLETION_KEY, report)
+            self.save_data(COMPLETION_STATE, state)
+            logger.info(f"MPStageFixer：下载对账 {report['checked']} 个任务，"
+                        f"待核 {report['alerts']}，证据不足 {report['incomplete']}")
+            if self._notify and notices:
+                self.post_message(mtype=None, title="下载已完成，请核对入库情况",
+                                  text="\n".join(notices) + "\n仅提醒，未改动任务或媒体。")
+        except Exception as err:
+            # 网络异常有时带有 API 地址、凭据或下载路径，不转发原始文本。
+            logger.warning(f"MPStageFixer：下载对账未完成（{type(err).__name__}），请核实服务配置和连通性")
+        finally:
+            COMPLETION_LOCK.release()
 
     def stop_service(self) -> None:
         """停止插件后台服务并释放资源。"""
@@ -664,6 +821,7 @@ class MPStageFixer(_PluginBase):
                 report["links"] = result
                 report["link_summary"] = linkreview.summary(result)
                 report["details"].extend(f"115 链接失效 · {s}" for s in result.get("samples", []))
+                report["details"].extend(f"未见关联 STRM · {s}" for s in result.get("unlinked_samples", []))
                 logger.info(f"MPStageFixer：{report['link_summary']}")
             if self._orphan_clean:
                 quarantined, o_guard, o_braked = stagefix.clean_orphan_sidecars(apply=True)
@@ -731,6 +889,11 @@ class MPStageFixer(_PluginBase):
             # 定向复查无残留时不覆盖全量扫描报告
             return
         self.save_data(REPORT_KEY, report)
+        if self._daily_report and report.get("source") != "quick":
+            data = {k: report[k] for k in ("source", "time", "findings", "aborted") if k in report}
+            data["links"] = {k: v for k, v in (report.get("links") or {}).items()
+                             if k in ("matched", "scanned", "incomplete")}
+            self.save_data("last_full_summary", data)
         if not self._notify:
             return
         interesting = (

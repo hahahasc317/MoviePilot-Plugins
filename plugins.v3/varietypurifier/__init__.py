@@ -9,7 +9,7 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.schemas.types import ChainEventType, EventType, MediaType
 
-from . import purifier
+from . import purifier, seasons
 from .purifier import DEFAULT_KEYWORDS, decide, is_subscribe_source, match_keyword
 
 DATA_SOURCES_KEY = "torrent_sources"
@@ -36,7 +36,7 @@ class VarietyPurifier(_PluginBase):
         "被拦文件保留在下载目录不影响做种。"
     )
     plugin_icon = ""
-    plugin_version = "1.3.1"
+    plugin_version = "1.4.0"
     plugin_author = "hahahasc317"
     plugin_config_prefix = "varietypurifier_"
     plugin_order = 16
@@ -50,6 +50,11 @@ class VarietyPurifier(_PluginBase):
     _exempt_manual = True
     _block_download = True
     _keywords: Tuple[str, ...] = DEFAULT_KEYWORDS
+    _season_rules = {}
+    _invalid_lines = []
+    _segment_review = False
+    _observations = {}
+    _segments = {}
 
     _torrent_sources: Dict[str, Dict[str, Any]] = {}
     _notify_buffer: List[str] = []
@@ -112,6 +117,14 @@ class VarietyPurifier(_PluginBase):
         if self._notify_timer is not None:
             self._notify_timer.cancel()
             self._notify_timer = None
+        self._enabled = False
+        self._season_rules, self._invalid_lines = seasons.rules((config or {}).get("season_rules"))
+        self._segment_review = bool((config or {}).get("segment_review", False))
+        with self._source_lock:
+            self._observations = {}
+            self._segments = {}
+        if self._invalid_lines:
+            logger.warning(f"综艺正片净化：分季规则无效或重复，已忽略行号 {self._invalid_lines}")
         if not config:
             with self._source_lock:
                 self._history_cache = {}
@@ -141,7 +154,8 @@ class VarietyPurifier(_PluginBase):
             f"仅综艺={self._scope_variety_only}，拦Part={self._block_parts}，"
             f"拦E00={self._block_special_ep}，下载准入拦截={self._block_download}，"
             f"手动放行={self._exempt_manual}，"
-            f"关键词 {len(self._keywords)} 个，来源映射 {len(self._torrent_sources)} 条"
+            f"关键词 {len(self._keywords)} 个，来源映射 {len(self._torrent_sources)} 条，"
+            f"分季规则 {len(self._season_rules)} 条，分期核对={self._segment_review}"
         )
 
     def get_state(self) -> bool:
@@ -266,6 +280,28 @@ class VarietyPurifier(_PluginBase):
                                     }
                                 ],
                             },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [
+                                    {"component": "VTextarea", "props": {
+                                        "model": "season_rules", "label": "分季补充规则（每行一季，留空关闭）",
+                                        "rows": 3, "placeholder": "123456 1 audit extra,kids",
+                                    }},
+                                    {"component": "VAlert", "props": {
+                                        "type": "info",
+                                        "text": "依次填写 TMDB 剧集编号、季号、模式、标记列表，用空格分隔。"
+                                                "audit 只记录，filter 过滤。extra 匹配独立 Extra 和加码版，"
+                                                "kids 匹配萌娃版和萌娃当家，vip 匹配会员专享版。多个标记用逗号分隔。"
+                                                "仅对订阅综艺的明确单集生效，混合包留待逐文件检查。"
+                                                "原有关键词继续独立生效，不必重复添加到排除词。",
+                                    }},
+                                    {"component": "VSwitch", "props": {
+                                        "model": "segment_review",
+                                        "label": "详情页对照分期编号（只读，不改名、不拦截）",
+                                    }},
+                                ],
+                            },
                         ],
                     }
                 ],
@@ -279,13 +315,38 @@ class VarietyPurifier(_PluginBase):
             "block_special_ep": True,
             "notify": True,
             "keywords": "，".join(DEFAULT_KEYWORDS),
+            "season_rules": "",
+            "segment_review": False,
         }
 
     def get_page(self) -> Optional[List[dict]]:
         """返回插件详情页面（最近拦截记录）。"""
+        page = []
+        if self._invalid_lines:
+            page.append({"component": "VAlert", "props": {
+                "type": "warning", "text": f"无效或重复的分季规则已忽略，行号 {self._invalid_lines}"}})
+        with self._source_lock:
+            observations = list(self._observations)
+            segments = set(self._segments)
+        if self._season_rules:
+            page.append({"component": "VAlert", "props": {
+                "type": "info", "title": "本次启动以来的分季判断（最近 20 个不同结果）",
+                "text": "\n".join(reversed(observations[-20:])) or "暂无命中。"}})
+        if self._segment_review:
+            scope = "近 1000 条成功剧集整理记录及近期订阅候选"
+            try:
+                segments.update(seasons.history())
+            except Exception:
+                scope = "整理历史不可用，仅对照近期订阅候选"
+            issues = seasons.conflicts(segments)
+            page.append({"component": "VAlert", "props": {
+                "type": "warning" if issues else "info",
+                "title": f"分期核对 · {scope}，疑似错位 {len(issues)} 项",
+                "text": ("标题里的分期可能随版本变化。仅提示，未更改文件。\n" + "\n".join(issues[:20])
+                         if issues else f"可对照的分期标记共 {len(segments)} 组，未发现冲突。")}})
         blocks = self.get_data(DATA_BLOCKS_KEY) or []
         if not blocks:
-            return [
+            return page + [
                 {
                     "component": "VAlert",
                     "props": {"type": "info", "text": "尚无拦截记录。"},
@@ -295,7 +356,7 @@ class VarietyPurifier(_PluginBase):
             f"{item.get('time', '-')}　{item.get('reason', '-')}\n　{item.get('file', '-')}"
             for item in blocks[:20]
         ]
-        return [
+        return page + [
             {
                 "component": "VAlert",
                 "props": {
@@ -383,8 +444,15 @@ class VarietyPurifier(_PluginBase):
                 block_parts=self._block_parts,
                 block_special_ep=self._block_special_ep,
             )
-            # 仅对可能拦截的文件核实手动来源，跳过正片、电影和范围外文件的数据库查询。
-            if result == "allow" or (self._exempt_manual and self._is_manual_torrent(path)):
+            if result == "allow":
+                if not self._season_rules or media_type != "电视剧" or "综艺" not in category:
+                    return
+                # 混合包的目录与解析标题可能标有 Extra，逐文件判定只能看当前文件名。
+                variant = self._season_decision(mediainfo, meta, filename, path=path)
+                if not variant:
+                    return
+                result = f"blocked:{variant}"
+            elif self._exempt_manual and self._is_manual_torrent(path):
                 return
             reason = {
                 "blocked:e00": "E00 特殊集号",
@@ -417,8 +485,9 @@ class VarietyPurifier(_PluginBase):
                 return
             kept = []
             dropped = []
+            origin = getattr(data, "origin", None)
             for context in contexts:
-                keyword = self._non_feature_keyword(context)
+                keyword = self._non_feature_keyword(context, origin)
                 if keyword:
                     title = str(getattr(getattr(context, "torrent_info", None), "title", "") or "")
                     dropped.append((title, keyword))
@@ -435,7 +504,7 @@ class VarietyPurifier(_PluginBase):
         except Exception as err:
             logger.error(f"综艺正片净化：选种过滤处理失败：{err}")
 
-    def _non_feature_keyword(self, context: Any) -> Optional[str]:
+    def _non_feature_keyword(self, context: Any, origin: Any = None, episodes: Any = None) -> Optional[str]:
         """判断候选是否为范围内综艺且标题/副标题命中非正片标记，返回命中的关键词。"""
         torrent_info = getattr(context, "torrent_info", None)
         mediainfo = getattr(context, "media_info", None)
@@ -452,7 +521,66 @@ class VarietyPurifier(_PluginBase):
             return None
         title = str(getattr(torrent_info, "title", "") or "")
         description = str(getattr(torrent_info, "description", "") or "")
-        return match_keyword(f"{title} {description}".strip(), self._keywords)
+        text = f"{title} {description}".strip()
+        old = match_keyword(text, self._keywords)
+        if old or "综艺" not in category or not (self._season_rules or self._segment_review):
+            return old
+        if not is_subscribe_source(getattr(origin, "value", origin)):
+            return None
+        try:
+            if getattr(context, "episode_group", None) or getattr(mediainfo, "episode_group", None):
+                return None
+            return self._season_decision(
+                mediainfo, getattr(context, "meta_info", None), seasons.labels(text),
+                selected=(getattr(context, "selected_episodes", None), episodes),
+            )
+        except Exception as err:
+            # 单项元数据异常不能让同一批次中已命中原关键词的资源重新入选。
+            logger.debug(f"综艺正片净化：跳过无法核对的分季候选（{type(err).__name__}）")
+            return None
+
+    def _season_decision(self, media: Any, meta: Any, text: str, *,
+                         path: Optional[str] = None, selected: tuple = ()) -> Optional[str]:
+        """候选按订阅来源，文件按哈希确认来源。缺少证据时放行补充规则。"""
+        key = seasons.single_episode(media, meta, text)
+        if not key:
+            return None
+        mid, season, episode = key
+        for values in selected:
+            if values and (not isinstance(values, (list, tuple, set, frozenset, range))
+                           or len(values) != 1 or str(next(iter(values))) != str(episode)):
+                return None
+        rule = self._season_rules.get((mid, season))
+        marker = seasons.variant(text, rule)
+        if not marker:
+            if self._segment_review and path is None:
+                mark = seasons.period(text)
+                if mark:
+                    with self._source_lock:
+                        self._segments[(*key, mark)] = True
+                        if len(self._segments) > 512:
+                            self._segments.pop(next(iter(self._segments)))
+            return None
+        phase = "候选"
+        if path is not None:
+            phase = "文件"
+            with self._source_lock:
+                cache = self._history_cache
+            if not path or self._cached_source(cache, f"hash-path:{path}", self._source_by_hash, path) is not False:
+                return None
+            with self._source_lock:
+                if cache is not self._history_cache:
+                    return None
+        enforce = rule.mode == "filter"
+        action = "拦截" if enforce else "仅记录"
+        summary = f"TMDB {mid} S{season:02d}E{episode:02d} {phase} {marker} {action}"
+        with self._source_lock:
+            if summary not in self._observations:
+                self._observations[summary] = True
+                if len(self._observations) > 100:
+                    self._observations.pop(next(iter(self._observations)))
+                logger.info(f"综艺正片净化：分季核对 {summary}")
+        return f"分季标记 {marker}" if enforce else None
 
     @eventmanager.register(ChainEventType.ResourceDownload)
     def on_resource_download(self, event: Event = None) -> None:
@@ -466,7 +594,7 @@ class VarietyPurifier(_PluginBase):
             if self._exempt_manual and str(getattr(data, "origin", "") or "") == "Manual":
                 return
             context = getattr(data, "context", None)
-            keyword = self._non_feature_keyword(context)
+            keyword = self._non_feature_keyword(context, getattr(data, "origin", None), getattr(data, "episodes", None))
             if not keyword:
                 return
             title = str(getattr(getattr(context, "torrent_info", None), "title", "") or "")

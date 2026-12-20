@@ -159,10 +159,12 @@ class Reviewer:
         if not self.complete or not self.known or not self.root.is_dir() or self.root.resolve() != self.root:
             return {"incomplete": True}
         used, pending = Counter(), []
+        seen_paths = set()
         result = dict(scanned=0, matched=0, aliases=0, unmatched=0, different=0,
                       checked=0, working=0, confirmed=0, held=0, samples=[])
         for file in _links(self.root):
             result["scanned"] += 1
+            seen_paths.add(file.relative_to(self.root))
             try:
                 old, stamp = _read(file, self.address)
                 fid = int(self.to_id(old))
@@ -184,6 +186,19 @@ class Reviewer:
             except (ValueError, TypeError, KeyError, IndexError, OSError, OverflowError):
                 result["unmatched"] += 1
         result["duplicate"] = sum(n > 1 for n in used.values())
+        # 反向盘点只列线索。同一路径格式不明、同编号异名、ISO 两种名称都避免重复计数。
+        # 生成规则可能排除某些视频，不能因为没有 STRM 就认定链接失效。
+        covered = {video.fid for p in seen_paths for video in self.files.get(p, ())}
+        unlinked = {}
+        if result["scanned"]:
+            for rel, videos in self.files.items():
+                if len(videos) != 1:
+                    continue
+                video = videos[0]
+                if video.stable and not used[video.fid] and video.fid not in covered:
+                    unlinked.setdefault(video.fid, rel)
+        result["unlinked"] = len(unlinked)
+        result["unlinked_samples"] = [_display(p) for p in list(unlinked.values())[:5]]
         if not result["scanned"] or result["different"] > _MAX_CHECKS:
             result["incomplete"] = True
         else:
@@ -227,4 +242,6 @@ def summary(data):
                f"路径或格式不明 {data['unmatched']} 份，重复指向 {data['duplicate']} 组。")
     if data.get("incomplete"):
         message += "本轮复核不完整。"
+    if data.get("unlinked"):
+        message += f"另有 {data['unlinked']} 个稳定视频未见同路径或同编号链接，请核对生成范围。"
     return message + "未自动改写。"

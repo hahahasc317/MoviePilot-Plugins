@@ -1,0 +1,116 @@
+"""使用合成数据检查日报口径、隐私边界与调度。"""
+from datetime import datetime
+import importlib.util
+import json
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+import sys
+
+from test_mpstagefixer_schedule import load_plugin
+
+SPEC = importlib.util.spec_from_file_location(
+    "stage_daily", Path(__file__).resolve().parents[1] / "plugins.v3" / "mpstagefixer" / "daily.py"
+)
+daily = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(daily)
+
+
+class DailyTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.path = root / "user.db"
+        self.folder = root / "logs"
+        (self.folder / "plugins").mkdir(parents=True)
+        db = sqlite3.connect(self.path)
+        db.executescript("""
+            CREATE TABLE subscribe(id);
+            INSERT INTO subscribe VALUES(9);
+            CREATE TABLE site(id,rss,is_active);
+            INSERT INTO site VALUES (8,'https://feed.invalid/secret',1);
+            CREATE TABLE subscriptionsitebudget(site_id,consecutive_failures,last_error,next_allowed_at);
+            INSERT INTO subscriptionsitebudget VALUES(8,11,'登录失败 secret',NULL);
+            CREATE TABLE transferhistory(date,status);
+            INSERT INTO transferhistory VALUES('2025-01-20 13:00:00',1),('2025-01-20 14:00:00',0);
+            CREATE TABLE downloadhistory(id,downloader,download_hash,media_source,media_id,seasons,episodes,date,note);
+        """)
+        for i, (date, ep, sid) in enumerate([(18, 1, 9), (20, 1, 9), (20, 2, 9), (20, 1, 10), (20, 1, None)]):
+            note = json.dumps({"subscription_download": {"subscription_id": sid}}) if sid else "?"
+            db.execute("INSERT INTO downloadhistory VALUES(?,?,?,?,?,?,?,?,?)",
+                       (i, "local", "a"*40, "tmdb", "7", "S01", str(ep), f"2025-01-{date} 13:00:00", note))
+        db.commit()
+        db.close()
+        self.now = datetime(2025, 1, 20, 21)
+
+    def test_retries_not_new_selections(self):
+        info = daily.collect(self.path, self.now)
+        self.assertEqual((info["downloads"], info["repeated"]), (4, 1))
+        self.assertEqual((info["success"], info["transfers"]), (1, 2))
+        self.assertEqual(info["budget"], [[8, 11, "登录或权限提示", ""]])
+        self.assertNotIn("secret", str(info))
+
+    def test_incomplete_window_and_no_leaks(self):
+        (self.folder / "moviepilot.log").write_text(
+            "【ERROR】2025-01-20 15:00:00 rss.py 获取 RSS 失败 https://feed.invalid/?secret\n"
+            "【ERROR】2025-01-20 15:00:00 torrents.py 返回 RSS 格式无效\n"
+            "【ERROR】2025-01-20 15:00:01 submission.py 限流\n"
+            "【ERROR】2025-01-20 15:00:02 qbittorrent.py 添加种子出错\n"
+            "【ERROR】2025-01-20 21:00:00 rss.py 获取 RSS 失败\n", encoding="utf8")
+        data = daily.collect(self.path, self.now)
+        self.assertEqual(data["errors"], {"rss": 1, "limited": 1, "add_error": 1})
+        self.assertEqual(data["rss"], {8: 1})
+        output = daily.summary(data, data, {"source": "quick"}, {"alerts": 2, "details": ["secret"]})
+        self.assertIn("覆盖不足", output)
+        self.assertIn("未解除提醒 2", output)
+        self.assertNotIn("最近全量扫描", output)
+        self.assertNotIn("secret", output)
+        self.assertNotIn("feed.invalid", output)
+
+    def test_missing_optional_table_and_symlink(self):
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("DROP TABLE subscriptionsitebudget")
+        conn.close()
+        (self.folder / "moviepilot.log").symlink_to(self.path)
+        info = daily.collect(self.path, self.now)
+        self.assertIsNone(info["budget"])
+        self.assertFalse(info["covered"])
+        self.assertFalse(info["errors"])
+
+    def test_two_monitors_one_path(self):
+        lines = ["【INFO】2025-01-20 13:"+clock+" 【"+origin+"】生成 STRM 文件成功：/private/"+title+".strm"
+                 for clock,origin,title in (
+                     ("00:00", "监控生活事件", "secret"), ("01:00", "监控整理STRM生成", "secret"),
+                     ("02:00", "监控生活事件", "other"), ("05:00", "监控整理STRM生成", "other"))]
+        (self.folder/"plugins"/"p115strmhelper.log").write_text("\n".join(lines), encoding="utf8")
+        report = daily.collect(self.path, self.now)
+        self.assertEqual(report["generation"], {"events": 4, "pairs": 1})
+        self.assertNotIn("private", str(report))
+
+    def test_notification_once_and_switches(self):
+        module = load_plugin()
+        plugin = module.MPStageFixer()
+        plugin._enabled = True
+        plugin.post_message = Mock()
+        state = {}
+        plugin.get_data = state.get
+        plugin.save_data = state.__setitem__
+        plugin._now = lambda: "2025-01-20 20:45:00"
+        module.daily = daily
+        sample = daily.collect(self.path, self.now)
+        with patch.dict(sys.modules, {"mpstagefixer": module}), patch.object(daily, "collect", return_value=sample) as get:
+            plugin._safe_health()
+            get.assert_not_called()
+            plugin._daily_report = True
+            plugin._safe_health()
+            plugin._safe_health()
+            get.assert_called_once()
+            plugin.post_message.assert_called_once()
+            plugin._notify = False
+            state.clear()
+            plugin._safe_health()
+            self.assertIn("summary", state[module.DAILY_KEY])
+            plugin.post_message.assert_called_once()

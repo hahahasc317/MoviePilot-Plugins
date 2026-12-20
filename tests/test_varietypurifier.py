@@ -1,7 +1,9 @@
 """综艺正片净化单测（宿主模块以桩替代）：python3 -m unittest discover tests"""
 import enum
 import importlib.util
+import sqlite3
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -52,6 +54,7 @@ sys.modules["varietypurifier"] = vp
 _pkg_spec.loader.exec_module(vp)
 purifier = sys.modules["varietypurifier.purifier"]
 KW = purifier.DEFAULT_KEYWORDS
+seasons = vp.seasons
 
 
 class KeywordTest(unittest.TestCase):
@@ -223,6 +226,173 @@ class TransferTest(unittest.TestCase):
                 self.assertTrue(self._transfer(name, episode=episode).cancel)
                 self.plugin._is_manual_torrent.return_value = True
                 self.assertFalse(self._transfer(name, episode=episode).cancel)
+
+
+def _season_ctx(title="Show.S02E03.Extra", description="", mid="123456", season=2, ep=3):
+    ctx = _ctx(title)
+    ctx.torrent_info.description = description
+    ctx.media_info.media_source = "themoviedb"
+    ctx.media_info.media_id = mid
+    ctx.meta_info = NS(begin_season=season, begin_episode=ep)
+    return ctx
+
+
+class SeasonalRulesTest(unittest.TestCase):
+    def setUp(self):
+        self.plugin = make_plugin()
+        self.plugin._seed_sources_from_history = Mock()
+        self.plugin._check_local_shadow = Mock()
+        self.configure()
+
+    def configure(self, rules="123456 2 filter extra", review=False):
+        self.plugin.init_plugin({"enabled": True, "notify": False, "season_rules": rules,
+                                 "segment_review": review})
+
+    def download(self, ctx, origin='Subscribe|{"id": 1, "name": "Example"}'):
+        data = NS(context=ctx, cancel=False, origin=origin)
+        self.plugin.on_resource_download(NS(event_data=data))
+        return data.cancel
+
+    def test_rules_default_off_and_duplicate_ignored(self):
+        defaults = self.plugin.get_form()[1]
+        self.assertEqual(defaults["season_rules"], "")
+        self.assertFalse(defaults["segment_review"])
+        self.configure("")
+        self.assertFalse(self.download(_season_ctx()))
+        self.configure("123456 2 audit extra\n123456 2 filter kids\n10 3 on raw\n123 1 filter .*")
+        self.assertFalse(self.plugin._season_rules)
+        self.assertEqual(self.plugin._invalid_lines, [1, 2, 3, 4])
+        self.assertTrue(self.download(_season_ctx("Show.S02E03.花絮")))
+
+    def test_audit_only_and_repeated_candidate_summary(self):
+        self.configure("123456 2 audit extra")
+        for _ in range(2):
+            self.assertFalse(self.download(_season_ctx(description="unused metadata")))
+        self.assertEqual(len(self.plugin._observations), 1)
+        self.assertIn("仅记录", str(self.plugin.get_page()))
+        self.assertNotIn("unused metadata", str(self.plugin.get_page()))
+        self.assertFalse(self.plugin.get_data(vp.DATA_BLOCKS_KEY))
+        self.plugin.init_plugin(None)
+        self.assertFalse(self.plugin.get_state())
+        self.assertFalse(self.plugin._season_rules)
+        self.assertFalse(self.plugin._observations)
+
+    def test_single_episode_replay_and_selection_order(self):
+        contexts = [_season_ctx(f"Show.S02E{n:02d}.{tag}.1080p", ep=n)
+                    for n, tag in [(1, "正片"), (2, "正片"), (3, "Extra"), (3, "正片"), (5, "正片.Extra")]]
+        data = NS(contexts=contexts, origin="Subscribe|1", updated=False)
+        self.plugin.on_resource_selection(NS(event_data=data))
+        self.assertEqual(data.updated_contexts, [contexts[i] for i in (0, 1, 3)])
+        self.assertEqual([self.download(c) for c in contexts], [False, False, True, False, True])
+        self.assertTrue(self.download(_season_ctx("Show.S02E03", "加碼版")))
+
+    def test_opt_in_markers_and_boundaries(self):
+        for tag in ("Extra2", "Extraordinary", "ExtrA1", "MyExtra", "萌娃版", "会员专享版", "特别行动"):
+            self.assertFalse(self.download(_season_ctx(f"Example.S02E03.{tag}")), tag)
+        self.configure("123456 2 filter kids，vip")
+        for tag in ("萌娃版", "萌娃当家", "会员专享版", "會員專享版"):
+            self.assertTrue(self.download(_season_ctx(f"Example.S02E03.{tag}")), tag)
+        self.assertFalse(self.download(_season_ctx()))
+
+    def test_identity_and_manual_exemptions(self):
+        for origin in ("Manual", "", "Unknown", "RSS", None):
+            self.assertFalse(self.download(_season_ctx(), origin))
+        self.assertFalse(self.download(_season_ctx(mid="111")))
+        self.assertFalse(self.download(_season_ctx("Show.S01E03.Extra", season=1)))
+        self.assertFalse(self.download(_season_ctx(season=3)))
+        for key, value in (("tmdb_id", "222"), ("type", "电影"), ("media_source", "douban"),
+                           ("library_category", "国产剧")):
+            ctx = _season_ctx()
+            setattr(ctx.media_info, key, value)
+            self.assertFalse(self.download(ctx))
+        self.assertFalse(self.download(_season_ctx("Show.Extra", season=None, ep=None)))
+
+    def test_description_links_are_not_candidate_labels(self):
+        ctx = _season_ctx("Show.S02E03", '正片 https://example.test/details?extra=1')
+        self.assertFalse(self.download(ctx))
+        ctx.torrent_info.description = '<a class="extra">剧集</a>'
+        self.assertFalse(self.download(ctx))
+        ctx.torrent_info.description = 'Extra https://example.test/details?id=3'
+        self.assertTrue(self.download(ctx))
+
+    def test_bad_optional_metadata_does_not_skip_existing_filter(self):
+        broken = _season_ctx()
+        class Broken:
+            @property
+            def episode_list(self):
+                raise ValueError()
+        broken.meta_info = Broken()
+        data = NS(contexts=[broken, _season_ctx("Show.S02E03.花絮")], origin="Subscribe|1", updated=False)
+        self.plugin.on_resource_selection(NS(event_data=data))
+        self.assertEqual(data.updated_contexts, [broken])
+
+    def test_protect_multi_episode_and_mixed_releases(self):
+        for tag in ("E03-E04.Extra", "E03E04.Extra", "E03-05.Extra", "E03.正片+加码版",
+                    "E03.正片 & Extra", "E03.加码版+正片", "E03.不含 Extra", "E03.全10集.Extra",
+                    "E03.Extra.Complete", "E03.合集.Extra", "E03.上中下.Extra", "E03.E04.Extra"):
+            self.assertFalse(self.download(_season_ctx("Show.S02" + tag)), tag)
+        for key, value in (("end_episode", 7), ("end_season", 4), ("episode_group", "alt"),
+                           ("season_list", [1, 2]), ("episode_list", [3, 4])):
+            ctx = _season_ctx()
+            setattr(ctx.meta_info, key, value)
+            self.assertFalse(self.download(ctx))
+        ctx = _season_ctx()
+        ctx.selected_episodes = {2, 3}
+        self.assertFalse(self.download(ctx))
+        ctx.selected_episodes = {2}
+        self.assertFalse(self.download(ctx))
+        ctx.selected_episodes = {3}
+        self.assertTrue(self.download(ctx))
+
+    def test_mixed_pack_checks_file_only_with_confirmed_subscription(self):
+        def intercept(name, manual):
+            ctx = _season_ctx()
+            ctx.meta_info.org_string = "Show.S02.Extra"
+            data = NS(cancel=False, fileitem=NS(name=name, path=f"/downloads/Pack.Extra/{name}"),
+                      mediainfo=ctx.media_info, meta=ctx.meta_info)
+            self.plugin._source_by_hash = Mock(return_value=manual)
+            self.plugin._history_cache = {}
+            self.plugin.on_transfer_intercept(NS(event_data=data))
+            return data.cancel
+        self.assertFalse(intercept("Show.S02E03.mkv", False))
+        self.plugin._source_by_hash.assert_not_called()
+        for manual in (None, True):
+            self.assertFalse(intercept("Show.S02E03.Extra.mkv", manual))
+        self.assertTrue(intercept("Show.S02E03.Extra.mkv", False))
+        self.configure("123456 2 audit extra")
+        self.assertFalse(intercept("Show.S02E03.Extra.mkv", False))
+
+    def test_segment_conflict_only_shown_as_hint(self):
+        self.configure("", review=True)
+        self.assertIsNone(seasons.period("第2期上线预告"))
+        self.assertIsNone(seasons.period("第2期上、第2期下"))
+        self.assertFalse(self.download(_season_ctx("Show.S02E03.第2期（上）")))
+        self.assertFalse(self.download(_season_ctx("Show.S02E03.第2期中")))
+        self.assertFalse(self.download(_season_ctx("Show.S02E04.第2期中", ep=4)))
+        self.assertFalse(self.download(_season_ctx("Show.S02E05.第2期中", ep=5), "Manual"))
+        with patch.object(seasons, "history", side_effect=sqlite3.OperationalError):
+            page = str(self.plugin.get_page())
+        self.assertIn("疑似错位 2 项", page)
+        self.assertIn("第2期中 对应 E03、E04", page)
+        self.assertNotIn("E05", page)
+        self.assertFalse(self.plugin.get_data(vp.DATA_BLOCKS_KEY))
+
+    def test_successful_transfer_mapping_ignores_other_groups_and_multi_episode(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dbfile = Path(tmpdir) / "db.sqlite"
+            db = sqlite3.connect(dbfile)
+            try:
+                db.execute("CREATE TABLE transferhistory (id INTEGER PRIMARY KEY, media_id, seasons, "
+                           "episodes, src, dest, media_source, type, status, episode_group)")
+                db.executemany("INSERT INTO transferhistory VALUES(NULL,'9','S02',?,'/Show.第3期上.mkv',"
+                               "'/第4期下/Show.strm','themoviedb','电视剧',?,?)",
+                               [("E03", 1, ""), ("E04", 0, ""), ("E05", 1, "alt"), ("E05-E07", 1, "")])
+                db.commit()
+            finally:
+                db.close()
+            before = dbfile.read_bytes()
+            self.assertEqual(seasons.history(dbfile), {("9", 2, 3, "第3期上")})
+            self.assertEqual(before, dbfile.read_bytes())
 
 
 if __name__ == "__main__":

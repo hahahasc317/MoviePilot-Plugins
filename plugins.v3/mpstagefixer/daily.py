@@ -1,0 +1,227 @@
+"""每日汇总。仅读业务库和受限的日志窗口，不保存地址、令牌、路径或原始报错。"""
+from __future__ import annotations
+
+from collections import Counter
+from contextlib import closing
+from datetime import datetime, timedelta
+import hashlib
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import time
+from urllib.parse import urlsplit
+
+STAMP = "%Y-%m-%d %H:%M:%S"
+_EVENT = re.compile(rb"^(?:\xef\xbb\xbf)?(?:\xe3\x80\x90|\[)(?:ERROR|CRITICAL|FATAL)(?:\xe3\x80\x91|\])\s*(\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d)")
+_URL = re.compile(r"https?://[^/\s?#]+", re.I)
+LIMIT = 48 * 1024 * 1024
+
+
+def _host(value):
+    try:
+        return urlsplit(value or "").hostname
+    except (ValueError, TypeError):
+        return None
+
+
+def logs(folder, start, end, hosts):
+    """最多读取 48 MiB。一个 RSS 请求常记录两条错误，仅计请求端一条。"""
+    totals = Counter()
+    rss = Counter()
+    oldest = None
+    remaining = LIMIT
+    if folder.resolve() != folder:
+        return {}, {}, False
+    for i in range(12):
+        file = folder / ("moviepilot.log" + (f".{i}" if i else ""))
+        try:
+            fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            break
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                break
+            f.seek(max(0, info.st_size - remaining))
+            need_stamp = True
+            while remaining:
+                line = f.readline(min(65536, remaining))
+                if not line:
+                    break
+                remaining -= len(line)
+                if need_stamp:
+                    hit = re.search(rb"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d", line[:60])
+                    if hit:
+                        need_stamp = False
+                        stamp = hit[0].decode().replace("T", " ")
+                        oldest = min(oldest or stamp, stamp)
+                match = _EVENT.match(line)
+                if not match or not start <= match[1].decode().replace("T", " ") < end:
+                    continue
+                body = line[match.end():match.end()+4096].decode("utf-8", "ignore")
+                if "rss.py" in body and "RSS" in body and "失败" in body:
+                    totals["rss"] += 1
+                    url = _URL.search(body)
+                    number = hosts.get(_host(url[0])) if url else None
+                    if number:
+                        rss[int(number)] += 1
+                elif "submission.py" in body and "限流" in body:
+                    totals["limited"] += 1
+                elif "qbittorrent.py" in body and "添加种子出错" in body:
+                    totals["add_error"] += 1
+        if not remaining or (oldest and oldest <= start):
+            break
+    return dict(totals), dict(rss), bool(oldest and oldest <= start)
+
+
+_GENERATION = re.compile(r"【(监控生活事件|监控整理STRM生成)】生成\s*STRM\s*文件成功[:：]\s*(/.*\.strm)\s*$", re.I)
+
+
+def paired_events(folder, start, end):
+    """按同路径两种事件在 120 秒内的成对次数统计，不推断内容相同或重复刮削。"""
+    if folder.resolve() != folder:
+        return None
+    last, pairs, total, remaining = {}, 0, 0, 16 * 1024 * 1024
+    for suffix in ("", ".1", ".2", ".3"):
+        try:
+            fd = os.open(folder/("p115strmhelper.log"+suffix), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            break
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                break
+            size = min(remaining, info.st_size)
+            f.seek(info.st_size - size)
+            remaining -= size
+            # 倒序读取，保留跨轮转边界的相邻事件。
+            for raw in reversed(f.read(size).splitlines()):
+                if b".strm" not in raw or b"STRM" not in raw:
+                    continue
+                stamp = re.search(rb"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", raw[:52])
+                if not stamp or not start <= stamp[0].decode() < end:
+                    continue
+                event = _GENERATION.search(raw[:8192].decode("utf-8", "replace"))
+                if not event:
+                    continue
+                try:
+                    when = datetime.strptime(stamp[0].decode(), STAMP)
+                except ValueError:
+                    continue
+                key = hashlib.sha256(event[2].encode()).digest()
+                total += 1
+                if key in last and last[key][0] != event[1] and 0 <= (last[key][1]-when).total_seconds() <= 120:
+                    pairs += 1
+                    del last[key]
+                else:
+                    last[key] = event[1], when
+            if not remaining:
+                break
+    return dict(events=total, pairs=pairs) if total else None
+
+
+def _budget(db):
+    try:
+        rows = db.execute("""
+            SELECT b.site_id,b.consecutive_failures,b.last_error,b.next_allowed_at
+            FROM subscriptionsitebudget b JOIN site s ON s.id=b.site_id
+            WHERE s.is_active=1 AND b.consecutive_failures>=2
+            ORDER BY b.consecutive_failures DESC,b.site_id LIMIT 10
+        """)
+        result = []
+        for number, count, err, until in rows:
+            detail = str(err or "").lower()
+            hint = "搜索失败"
+            for rule, label in [(r"登录|权限|认证|401|403", "登录或权限提示"),
+                                (r"频繁|限流|429", "限流"), (r"超时|timeout", "超时")]:
+                if re.search(rule, detail):
+                    hint = label
+                    break
+            cooldown = ""
+            try:
+                moment = datetime.fromisoformat(until)
+                if moment.timestamp() > time.time():
+                    cooldown = moment.astimezone().strftime("%m-%d %H:%M")
+            except (TypeError, ValueError, OverflowError):
+                pass
+            result.append([int(number), int(count), hint, cooldown])
+        return result
+    except sqlite3.Error:
+        return None
+
+
+def collect(path: Path, now=None):
+    if not path.is_file() or path.resolve() != path:
+        raise ValueError("未找到主库")
+    end = (now or datetime.now()).replace(microsecond=0)
+    start = end - timedelta(days=1)
+    window = (start.strftime(STAMP), end.strftime(STAMP))
+    begin = time.monotonic()
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=1)) as db:
+        db.set_progress_handler(lambda: int(time.monotonic() - begin > 4), 5000)
+        downloads = db.execute("SELECT count(*) FROM downloadhistory WHERE date>=? AND date<?", window).fetchone()[0]
+        transfers, success = db.execute("""
+            SELECT count(*),coalesce(sum(CASE WHEN status=1 THEN 1 ELSE 0 END),0)
+            FROM transferhistory WHERE date>=? AND date<?""", window).fetchone()
+        subs = db.execute("SELECT count(*) FROM subscribe").fetchone()[0]
+        # 同一订阅、同一下载器、同一哈希与相同集号仍可能是必要的重试。
+        repeated = db.execute("""
+            WITH recent AS (
+              SELECT downloader,download_hash,media_source,media_id,seasons,episodes,date,id,
+                     CASE WHEN json_valid(note) THEN json_extract(note,'$.subscription_download.subscription_id') END sid
+              FROM downloadhistory WHERE date>=? AND date<? AND length(download_hash)=40 AND episodes<>''
+            ), numbered AS (
+              SELECT date,row_number() OVER (
+                PARTITION BY sid,downloader,download_hash,media_source,media_id,seasons,episodes
+                ORDER BY date,id) AS seq FROM recent WHERE sid IS NOT NULL
+            ) SELECT count(*) FROM numbered WHERE seq>1 AND date>=?
+        """, ((end-timedelta(days=7)).strftime(STAMP), window[1], window[0])).fetchone()[0]
+        budgets = _budget(db)
+        hosts = {}
+        for number, url in db.execute("SELECT id,rss FROM site WHERE is_active=1"):
+            host = _host(url)
+            if host:
+                hosts[host] = None if host in hosts else number
+    latency = int((time.monotonic()-begin)*1000)
+    errors, rss, covered = logs(path.parent/"logs", *window, hosts)
+    return dict(time=window[1], downloads=downloads, subscriptions=subs, repeated=repeated,
+                transfers=transfers, success=success, database=path.stat().st_size, query_ms=latency,
+                budget=budgets, generation=paired_events(path.parent/"logs"/"plugins", *window), errors=errors, rss=rss, covered=covered)
+
+
+def summary(data, old, sweep, completion):
+    lines = [
+        f"{data['time']} 前 24 小时，订阅共 {data['subscriptions']} 条",
+        f"下载登记 {data['downloads']}，其中近 7 天同任务同集再次登记 {data['repeated']}（含重试）",
+        f"整理成功 {data['success']} / {data['transfers']} 次",
+    ]
+    if completion:
+        lines.append(f"入库对账 {completion.get('time', '')}，待复查 {completion.get('waiting', 0)}，"
+                     f"未解除提醒 {completion.get('alerts', 0)}，本轮证据不足 {completion.get('incomplete', 0)}")
+    if sweep and sweep.get("source") != "quick":
+        line = f"最近全量扫描 {sweep.get('time', '')}，暂存发现 {sweep.get('findings', 0)}"
+        link = sweep.get("links") or {}
+        if link:
+            line += f"，链接匹配 {link.get('matched', 0)} / {link.get('scanned', 0)}"
+        if sweep.get("aborted") or link.get("incomplete"):
+            line += "（扫描不完整）"
+        lines.append(line)
+    if data.get("generation"):
+        gen = data["generation"]
+        lines.append(f"可见 STRM 生成事件 {gen['events']} 条，其中两种监控在两分钟内处理同一路径 {gen['pairs']} 对")
+    errors = data["errors"]
+    scope = "日志" if data["covered"] else "可见日志（覆盖不足 24 小时）"
+    lines.append(f"{scope}中 RSS 请求异常 {errors.get('rss', 0)}，提交限流 {errors.get('limited', 0)}，"
+                 f"qB 添加错误 {errors.get('add_error', 0)} 次")
+    if data["rss"]:
+        lines.append("RSS 异常分布 " + "、".join(f"站点 {int(i)} 有 {n} 次" for i,n in data["rss"].items()))
+    if data["budget"] is None:
+        lines.append("未读取到站点退避状态")
+    for number, count, hint, until in data["budget"] or []:
+        lines.append(f"站点 {number} 连续失败 {count} 次，{hint}" + (f"，等待至 {until}" if until else ""))
+    growth = (f"，较上次 {(data['database']-old['database'])/1048576:+.1f} MiB"
+              if old.get("database") else "")
+    lines.append(f"主库 {data['database']/1048576:.1f} MiB{growth}，本次汇总查询 {data['query_ms']} ms")
+    return "\n".join(lines)

@@ -29,6 +29,8 @@ from .library import LibraryMixin
 from .selection import SelectionMixin
 from .estimation import EstimationMixin
 from .cleanup import CleanupMixin
+from .decision import Decisions
+from .duplicates import ProbeBudget
 
 
 
@@ -53,7 +55,7 @@ class BitrateSelector(
         "并支持每天定时巡检媒体库低码集、自动触发订阅搜索洗版。"
     )
     plugin_icon = ""
-    plugin_version = "1.9.1"
+    plugin_version = "2.0.0"
     plugin_label = "下载管理"
     plugin_author = "hahahasc317"
     plugin_config_prefix = "bitrateselector_"
@@ -73,6 +75,12 @@ class BitrateSelector(
     _min_seeders = DEFAULT_MIN_SEEDERS
     _cleanup_enabled = True
     _recover_failed_episodes = False
+    _decision_audit = False
+    _skip_verified_duplicates = False
+    _inspect_spacing = 0
+    _inspect_stop = None
+    _decisions = None
+    _duplicate_probe = None
     _baselines: Dict[str, Dict[str, Any]] = {}
     # 基线读改写锁：下载事件、播种线程、定时任务会并发修改 _baselines
     _baseline_lock = threading.RLock()
@@ -160,6 +168,15 @@ class BitrateSelector(
         self._notify = bool(config.get("notify"))
         self._wash_enabled = bool(config.get("wash_enabled"))
         self._recover_failed_episodes = config.get("recover_failed_episodes") is True
+        self._decision_audit = config.get("decision_audit") is True
+        self._skip_verified_duplicates = config.get("skip_verified_duplicates") is True
+        self._decisions = Decisions() if self._decision_audit else None
+        self._duplicate_probe = ProbeBudget() if self._decision_audit or self._skip_verified_duplicates else None
+        self._inspect_stop = threading.Event()
+        try:
+            self._inspect_spacing = min(30, max(0, int(config.get("inspect_spacing") or 0)))
+        except (TypeError, ValueError, OverflowError):
+            self._inspect_spacing = 0
         self._library_root = (
             str(config.get("library_root") or DEFAULT_LIBRARY_ROOT).rstrip("/")
             or DEFAULT_LIBRARY_ROOT
@@ -498,6 +515,24 @@ class BitrateSelector(
                 ],
             }
         ]
+        form[0]["content"].insert(-1, {
+            "component": "VRow",
+            "content": [
+                {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{
+                    "component": kind,
+                    "props": {"model": key, "label": label, "hint": hint, "persistent-hint": True,
+                              **({"type": "number", "min": 0, "max": 30} if kind == "VTextField" else {})},
+                }]}
+                for kind, key, label, hint in (
+                    ("VSwitch", "decision_audit", "记录洗版判定",
+                     "显示提升比例、重复选集证据和疑似同名冲突。只开启记录不会改变结果。"),
+                    ("VSwitch", "skip_verified_duplicates", "跳过已核实的重复选集",
+                     "仅作用于分集洗版。核实下载器的已选文件与同一订阅任务，不影响补缺。建议先只记录。"),
+                    ("VTextField", "inspect_spacing", "巡检搜索最小间隔（秒）",
+                     "0 沿用原流程。1 到 30 秒时合并本轮同订阅任务，错开连续搜索。"),
+                )
+            ],
+        })
         defaults = {
             "enabled": False,
             "notify": True,
@@ -512,6 +547,9 @@ class BitrateSelector(
             "min_seeders": DEFAULT_MIN_SEEDERS,
             "cleanup_enabled": True,
             "recover_failed_episodes": False,
+            "decision_audit": False,
+            "skip_verified_duplicates": False,
+            "inspect_spacing": 0,
         }
         return form, defaults
 
@@ -519,6 +557,7 @@ class BitrateSelector(
         """返回插件详情页面。"""
         if not self._enabled:
             return None
+        audit = self._decisions
         return [
             {
                 "component": "VAlert",
@@ -530,6 +569,10 @@ class BitrateSelector(
                 },
             },
             *self._patch_status_page(),
+            *([{"component": "VAlert", "props": {
+                "type": "info", "variant": "tonal", "title": "近期洗版判断（最近 10 条）",
+                "text": "\n".join(audit.page()) or "暂无判定记录",
+            }}] if audit else []),
         ]
 
     def _patch_status_page(self) -> List[Dict[str, Any]]:
@@ -561,6 +604,10 @@ class BitrateSelector(
 
     def stop_service(self) -> None:
         """停止插件后台服务并清理运行时缓存。"""
+        if self._inspect_stop:
+            self._inspect_stop.set()
+        self._decisions = None
+        self._duplicate_probe = None
         self._remove_wash_patch()
         self._runtime_cache = {}
         self._libdur_cache = {}
