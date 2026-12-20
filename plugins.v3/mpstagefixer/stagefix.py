@@ -1,6 +1,5 @@
 """mp-stage 暂存残留扫描与修复引擎。
 
-移植自实证脚本（2026-10-25 首例，2026-11-06 光阴之外 E32/E33/E35 复证）：
 MoviePilot 持久化整理经 CloudDrive2 写 115 时，上传期对象为暂存名
 `某某.mkv**.mp-stage-<hex>`；上传完成后 CD2 promote 改名到正式名。promote 失败时
 对象永久残留（115 对象级隐藏尾巴属性会拼回 `**`，三条改名通道均不可修复），
@@ -629,7 +628,13 @@ def _read_sidecar(fd: int, name: str) -> bytes:
 
 def _sidecar_snapshot(fd: int, name: str) -> Optional[tuple]:
     """记录两份边车和现用媒体的身份。三者都须稳定至少 24 小时。"""
-    owner = _episode_owner(os.listdir(fd), name)
+    # 部分容器文件系统会在打开的目录句柄上缓存枚举结果。dup 共享该状态，
+    # 每轮从已固定的同一目录重新打开 "."，不通过可能已被替换的路径回查。
+    view = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+    try:
+        owner = _episode_owner(os.listdir(view), name)
+    finally:
+        os.close(view)
     if not owner:
         return None
     media, peer = owner
@@ -668,6 +673,7 @@ def _quarantine_batch():
 
 def _quarantine_one(src: int, dest: int, name: str, snapshot: tuple) -> bool:
     """跨挂载先独占写入并落盘，回读验证通过后再移出原件。"""
+    directory_stamp = _file_stamp(os.fstat(src))
     data = _duplicate_bytes(src, name, snapshot)
     if data is None:
         return False
@@ -685,6 +691,8 @@ def _quarantine_one(src: int, dest: int, name: str, snapshot: tuple) -> bool:
     os.unlink(pending, dir_fd=dest)
     os.fsync(dest)
     if _read_sidecar(dest, name) != data or _sidecar_snapshot(src, name) != snapshot:
+        return False
+    if _file_stamp(os.fstat(src)) != directory_stamp:
         return False
     os.unlink(name, dir_fd=src)
     return True

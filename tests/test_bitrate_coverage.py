@@ -84,6 +84,10 @@ class CoverageTest(unittest.TestCase):
 
     def test_empty_results_cached_briefly_then_retried(self):
         plugin = bs.BitrateSelector()
+        # TMDB 别名目录检索先于 _find_show_dir，不能让宿主的真实媒体参与空目录测试。
+        empty = tempfile.TemporaryDirectory()
+        self.addCleanup(empty.cleanup)
+        plugin._library_root = empty.name
         lookup = Mock(return_value=[])
         plugin._tmdb_chain = NS(tmdb_episodes=lookup)
         plugin._find_show_dir = Mock(return_value=None)
@@ -123,7 +127,7 @@ class CoverageTest(unittest.TestCase):
 
     def test_stale_sidecar_cannot_seed_a_high_baseline_without_media(self):
         with tempfile.TemporaryDirectory() as tmp:
-            season = Path(tmp, "玫瑰战争 (2026)", "Season 1")
+            season = Path(tmp, "Test Series (2030)", "Season 1")
             season.mkdir(parents=True)
             for ep in (1, 2, 3):
                 (season / f"S01E0{ep}-mediainfo.json").touch()
@@ -131,7 +135,7 @@ class CoverageTest(unittest.TestCase):
             (season / "S01E03.MKV").touch()
             self.plugin._mediainfo_bitrate_mbps = Mock(return_value=25.0)
             self.plugin._seed_verify_budget = 0
-            self.plugin._seed_subscription_baseline(make_subscribe(), Path(tmp))
+            self.plugin._seed_subscription_baseline(make_subscribe(name="Test Series", year="2030"), Path(tmp))
             episodes = self.plugin._baselines["themoviedb:299276:1"]["episodes"]
             self.assertEqual([episodes[str(i)] for i in (1, 2, 3)], [9, 25, 25])
             self.assertTrue((season / "S01E01-mediainfo.json").exists())

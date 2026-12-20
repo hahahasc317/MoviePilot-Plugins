@@ -303,6 +303,35 @@ class OrphanSidecarTest(unittest.TestCase):
             self.assertEqual(stagefix.clean_orphan_sidecars(), (0, 1, False))
         self.assertTrue(old.exists())
 
+    def test_snapshot_gets_fresh_view_of_pinned_directory(self):
+        old, _, _ = self._pair()
+        with stagefix._sidecar_dir(self.root, str(old.parent.relative_to(self.root))) as fd:
+            stale = os.listdir(fd)
+            listing = os.listdir
+
+            def cached(view):
+                return stale if view == fd else listing(view)
+
+            with patch.object(stagefix.os, "listdir", side_effect=cached):
+                self.assertIsNotNone(stagefix._sidecar_snapshot(fd, old.name))
+                self._touch(self._prefix() + "1080p.mkv")
+                self.assertIsNone(stagefix._sidecar_snapshot(fd, old.name))
+        self.assertTrue(old.exists())
+
+    def test_source_directory_changed_during_publication_keeps_original(self):
+        old, _, _ = self._pair()
+        publish = stagefix.os.link
+
+        def change_and_publish(*args, **kwargs):
+            (old.parent / "new.txt").write_text("other")
+            stamp = old.parent.stat().st_mtime - 12
+            os.utime(old.parent, (stamp, stamp))
+            return publish(*args, **kwargs)
+
+        with patch.object(stagefix.os, "link", side_effect=change_and_publish):
+            self.assertEqual(stagefix.clean_orphan_sidecars(), (0, 1, False))
+        self.assertTrue(old.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
