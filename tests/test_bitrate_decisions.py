@@ -99,6 +99,111 @@ class DuplicateAudit(unittest.TestCase):
         self.assertNotIn("example.org", self.audit.digest())
         self.assertIsNone(self.t.info_hash)
 
+    def guarded_submit(self, data):
+        self.plugin._enabled = self.plugin._wash_enabled = True
+        self.plugin._skip_imported_submissions = True
+        self.plugin.on_resource_submit(NS(event_data=data))
+
+    def test_only_the_current_submit_is_skipped_for_a_complete_match(self):
+        data = self.event_data()
+        before = json.dumps(self.plugin._baselines)
+        self.guarded_submit(data)
+        self.assertTrue(data.cancel)
+        self.assertEqual(data.source, "码率优选")
+        self.assertIn("2 集全部已入库", data.reason)
+        self.assertEqual(data.episodes, {5, 8})
+        self.assertIn("已跳过重复提交", self.audit.digest())
+        self.assertNotIn(self.fx.digest, self.audit.digest().lower())
+        self.assertEqual(json.dumps(self.plugin._baselines), before)
+        self.assertEqual(self.probe.method_calls, [call.fetch("client", self.fx.digest)])
+        self.assertTrue(all(p.is_file() for p in self.fx.links.values()))
+
+    def test_guard_does_not_depend_on_logging_or_candidate_filter(self):
+        self.plugin._skip_verified_duplicates = False
+        self.plugin._decisions = None
+        data = self.event_data()
+        data.episodes = {5}
+        self.guarded_submit(data)
+        self.assertTrue(data.cancel)
+        self.assertEqual(data.episodes, {5})
+
+    def test_submitted_whole_selection_including_any_new_episode_is_preserved(self):
+        data = self.event_data()
+        data.episodes.add(11)
+        self.guarded_submit(data)
+        self.assertFalse(data.cancel)
+        self.assertEqual(data.episodes, {5, 8, 11})
+        self.assertIn("部分重合 2/3 集", self.audit.digest())
+        data.episodes.remove(11)
+        self.items[0].priority = 0
+        self.guarded_submit(data)
+        self.assertFalse(data.cancel)
+        self.assertEqual(data.episodes, {5, 8})
+
+    def test_submit_skips_neither_downloading_nor_paused_tasks(self):
+        for state, speed, complete in (("downloading", "3.8M", .6), ("downloading", "0.0B", .6),
+                                       ("downloading", 123, 1), ("paused", 0, 1),
+                                       ("unknown", 0, 1), ("completed", 0, .9)):
+            data = self.event_data()
+            self.task.state, self.task.dlspeed = state, speed
+            self.items[0].progress = complete
+            with self.subTest(state=state, speed=speed, complete=complete):
+                self.guarded_submit(data)
+                self.assertFalse(data.cancel)
+
+    def test_no_cancel_for_replacement_failed_receipt_or_missing_file(self):
+        data = self.event_data()
+        self.fx.update("UPDATE transferhistory SET download_hash=? WHERE id=5", "b" * 40)
+        self.guarded_submit(data)
+        self.assertFalse(data.cancel)
+        self.fx.update("UPDATE transferhistory SET download_hash=? WHERE id=5", self.fx.digest)
+        self.fx.update("INSERT INTO transferhistory SELECT 12,media_source,media_id,type,0,seasons,episodes,"
+                       "download_hash,downloader,episode_group,dest,dest_storage,src_fileitem,dest_fileitem,src "
+                       "FROM transferhistory WHERE id=8")
+        self.guarded_submit(data)
+        self.assertFalse(data.cancel)
+        self.fx.update("DELETE FROM transferhistory WHERE id=12")
+        self.fx.links[8].unlink()
+        self.guarded_submit(data)
+        self.assertFalse(data.cancel)
+
+    def test_manual_or_mixed_identity_is_never_skipped_even_with_switch_enabled(self):
+        data = self.event_data()
+        for key, value in (("origin", "Manual"), ("user_specified", True), ("user_specified", None),
+                           ("hashes", ["b"*40]), ("hashes", [self.fx.digest, "c"*64]),
+                           ("downloader", "other"), ("episodes", set()), ("episodes", {True})):
+            candidate = NS(**{**vars(data), key:value})
+            self.guarded_submit(candidate)
+            self.assertFalse(candidate.cancel, key)
+        self.fx.update("UPDATE subscribe SET owner_identity='different'")
+        self.guarded_submit(data)
+        self.assertFalse(data.cancel)
+
+    def test_submit_does_not_cancel_when_selection_changes_during_probe_or_downloader_fails(self):
+        data = self.event_data()
+        def concurrent_selection(*args):
+            data.episodes.add(11)
+            return self.task, self.items
+        self.probe.fetch.side_effect = concurrent_selection
+        self.guarded_submit(data)
+        self.assertFalse(data.cancel)
+        data.episodes.remove(11)
+        self.probe.fetch.side_effect = TimeoutError("unavailable")
+        self.guarded_submit(data)
+        self.assertFalse(data.cancel)
+        self.assertNotIn("unavailable", self.audit.digest())
+
+    def test_guard_is_opt_in_and_inactive_when_wash_is_off(self):
+        data = self.event_data()
+        self.plugin._enabled = self.plugin._wash_enabled = True
+        self.assertFalse(self.plugin._skip_imported_submissions)
+        self.plugin.on_resource_submit(NS(event_data=data))
+        self.assertFalse(data.cancel)
+        self.plugin._skip_imported_submissions = True
+        self.plugin._wash_enabled = False
+        self.plugin.on_resource_submit(NS(event_data=data))
+        self.assertFalse(data.cancel)
+
     def test_submit_excludes_manual_mixed_and_bad_identities(self):
         data = self.event_data()
         for key, value in (("origin","Manual"), ("user_specified",True), ("cancel", True),

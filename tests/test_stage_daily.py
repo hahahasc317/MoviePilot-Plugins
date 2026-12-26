@@ -1,4 +1,5 @@
 """使用合成数据检查日报口径、隐私边界与调度。"""
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
@@ -55,12 +56,11 @@ class DailyTests(unittest.TestCase):
         self.assertNotIn("secret", str(info))
 
     def test_distinguish_previous_selection_from_earlier_retry(self):
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("INSERT INTO downloadhistory SELECT 7,downloader,upper(download_hash),"
                        "media_source,media_id,seasons,episodes,date,note FROM downloadhistory WHERE id=1")
             db.execute("INSERT INTO downloadhistory SELECT 8,downloader,download_hash,"
                        "media_source,media_id,'S02',episodes,date,note FROM downloadhistory WHERE id=1")
-        db.close()
         info = daily.collect(self.path, self.now)
         self.assertEqual((info["repeated"], info["same_as_last"], info["changed"]), (2, 1, 2))
         self.assertIn("集号有变化 2 次", daily.summary(info, {}, {}, {}))
@@ -99,16 +99,15 @@ class DailyTests(unittest.TestCase):
         self.assertNotIn("feed.invalid", output)
 
     def test_missing_optional_table_and_symlink(self):
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute("DROP TABLE subscriptionsitebudget")
-        conn.close()
         (self.folder / "moviepilot.log").symlink_to(self.path)
         info = daily.collect(self.path, self.now)
         self.assertIsNone(info["budget"])
         self.assertFalse(info["covered"])
 
     def test_private_site_labels_and_separate_issue_counts(self):
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("ALTER TABLE site ADD COLUMN name")
             db.execute("UPDATE site SET name='示例站'")
             db.execute("INSERT INTO site VALUES (9,'https://feed2.invalid',1,'https://unsafe.invalid/token')")
@@ -209,7 +208,7 @@ class DailyTests(unittest.TestCase):
     def site_rows(self):
         future = self.now + timedelta(minutes=17, seconds=9)
         stamp = future.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("ALTER TABLE site ADD COLUMN name")
             db.execute("ALTER TABLE subscriptionsitebudget ADD COLUMN last_outcome")
             db.execute("UPDATE site SET name='原站'")
@@ -225,7 +224,6 @@ class DailyTests(unittest.TestCase):
                 db.execute("INSERT INTO site VALUES (?,NULL,?,?)", (number, active, name))
                 detail = "触发流控规则 secret" if number == 9 else "private"
                 db.execute("INSERT INTO subscriptionsitebudget VALUES (?,0,?,?,?)", (number, detail, until, status))
-        db.close()
         return future
 
     def test_live_waiting_sites_rechecked_on_open_and_never_requested(self):
@@ -260,9 +258,8 @@ class DailyTests(unittest.TestCase):
         other.symlink_to(self.path)
         self.assertEqual(daily.current_sites(other), [])
         self.assertEqual(daily.current_sites(self.path, self.now), ["站点 8 · 连续失败 11 次，登录或权限提示"])
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DROP TABLE subscriptionsitebudget")
-        db.close()
         self.assertEqual(daily.current_sites(self.path, self.now), [])
 
     def test_site_panel_switch_and_empty_result(self):

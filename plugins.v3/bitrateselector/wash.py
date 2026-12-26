@@ -321,7 +321,7 @@ class WashMixin:
         # 对未被原规则覆盖的候选，只检查本轮确实达到提升要求且已有下载记录的集。
         probe = self._duplicate_probe
         eligible = downloaded.intersection(washable_eps)
-        if probe and eligible:
+        if probe and eligible and (self._decisions or self._skip_verified_duplicates):
             verified, reason = duplicates.check(probe, subscribe, context, eligible, self._library_root)
             skipped = verified.intersection(eligible) if self._skip_verified_duplicates else set()
             self._log_decision(subscribe, lambda: (

@@ -184,7 +184,7 @@ def _selected(files, episodes, season):
     return result
 
 
-def _imported(files, root, mid, season, digest, downloader):
+def _imported(files, root, mid, season, digest, downloader, *, strict=False):
     """只对入库来源文件、最新整理回执、115 索引和当前 STRM 同时匹配的单集作结论。"""
     if not files or not root.is_absolute():
         return set()
@@ -192,18 +192,18 @@ def _imported(files, root, mid, season, digest, downloader):
         db.execute("PRAGMA busy_timeout=80")
         rows = db.execute("""
             SELECT seasons, episodes, download_hash, downloader, episode_group, src, dest,
-                   dest_storage, src_fileitem, dest_fileitem
+                   dest_storage, src_fileitem, dest_fileitem, status
             FROM transferhistory
-            WHERE media_source='themoviedb' AND media_id=? AND type='电视剧' AND status=1
+            WHERE media_source='themoviedb' AND media_id=? AND type='电视剧' AND (status=1 OR ?)
             ORDER BY id DESC LIMIT 256
-        """, (mid,)).fetchall()
+        """, (mid, strict)).fetchall()
     found = set()
     with closing(readonly(samepack._CONFIG / "plugins/P115StrmHelper/plugin.db")) as index:
         index.execute("PRAGMA busy_timeout=80")
         for ep, item in files.items():
             row = next((r for r in rows if _season_overlap(r["seasons"], season)
                         and _overlap(r["episodes"], ep)), None)
-            if (not row or row["episode_group"] or row["seasons"] != f"S{season:02d}"
+            if (not row or row["status"] != 1 or row["episode_group"] or row["seasons"] != f"S{season:02d}"
                     or row["episodes"] != f"E{ep:02d}" or row["downloader"] != downloader
                     or (row["download_hash"] or "").lower() != digest
                     or Path(row["src"]).name != Path(item.name).name):
@@ -217,7 +217,7 @@ def _imported(files, root, mid, season, digest, downloader):
     return found
 
 
-def check(probe, sub, context, episodes, root, *, resolved=None):
+def check(probe, sub, context, episodes, root, *, resolved=None, imported_only=False):
     """返回可跳过的分集集合以及可公开展示的判断依据。"""
     if not episodes:
         return set(), ""
@@ -266,31 +266,38 @@ def check(probe, sub, context, episodes, root, *, resolved=None):
                     active.add(ep)
                 elif moving is False:
                     stopped += 1
-        imported = _imported(complete, Path(root), mid, season, digest, downloader)
+        imported = _imported(complete, Path(root), mid, season, digest, downloader, strict=imported_only)
         message = (f"{source}，下载中 {len(active)} 集，已入库 {len(imported)} 集，"
                    f"完成但当前入库版本未核实 {len(complete) - len(imported)} 集，"
                    f"任务当前零速且未完成 {stopped} 集，"
                    f"暂停或状态未核实 {len(selected) - len(complete) - len(active) - stopped} 集")
+        if imported_only:
+            # 提交事件只能整次取消。既有任务还在下载或状态不明确时，不影响原有选集。
+            if not resolved or digest != resolved or state != "completed":
+                return set(), message
+            return imported, message
         return (set() if source == "仅同站同标题" else active | imported), message
     except Exception:
         # 插件接口、下载器和 SQLite 任一不可用时，绝不能连带影响原有洗版与补集判定。
         return set(), "核验条件不足"
 
 
-def submitted(probe, data, root):
-    """宿主完成解析后再核对真实任务。只读诊断，不修改事件或订阅，也不保存标识。"""
+def submitted(probe, data, root, *, skip_imported=False):
+    """默认只记录。明确启用时，仅跳过同任务全组选集已完成且仍在库的本次提交。"""
     if (not probe or getattr(data, "cancel", False) or getattr(data, "user_specified", True)
             or not isinstance(data.origin, str) or not data.origin.startswith("Subscribe|")
             or len(data.origin) > 16384):
         return None
-    sid = json.loads(data.origin.split("|", 1)[1]).get("id")
+    origin = data.origin
+    sid = json.loads(origin.split("|", 1)[1]).get("id")
     if type(sid) is not int or sid < 1:
         return None
     hashes = data.hashes
     if (not isinstance(hashes, (tuple, list)) or len(hashes) != 1
             or not re.fullmatch("[0-9a-fA-F]{40}", hashes[0])):
         return None
-    digest = hashes[0].lower()
+    original_hash = hashes[0]
+    digest = original_hash.lower()
     ctx = data.context
     season = getattr(ctx.meta_info, "begin_season", None)
     mid = tmdb_id(ctx.media_info)
@@ -311,9 +318,19 @@ def submitted(probe, data, root):
             return None
     sub = SimpleNamespace(id=sid, season=season, media_id=mid, media_source="themoviedb",
                           best_version=True, downloader=getattr(data, "downloader", None))
-    verified, reason = check(probe, sub, ctx, requested, root, resolved=digest)
+    enforce = (skip_imported is True and getattr(data, "user_specified", None) is False
+               and getattr(data, "cancel", None) is False)
+    requested = frozenset(requested)
+    verified, reason = check(probe, sub, ctx, requested, root, resolved=digest, imported_only=enforce)
     if verified == requested:
         outcome = "全部目标集已有证据"
+        if (enforce and data.cancel is False and data.user_specified is False
+                and data.episodes == requested and data.context is ctx and data.origin == origin
+                and list(data.hashes) == [original_hash] and getattr(data, "downloader", None) == sub.downloader):
+            data.source = "码率优选"
+            data.reason = f"同一订阅任务所选 {len(requested)} 集全部已入库，跳过重复提交"
+            data.cancel = True
+            return sub, f"提交复核 {outcome}。{reason}。已跳过重复提交"
     elif verified:
         outcome = f"部分重合 {len(verified)}/{len(requested)} 集"
     else:

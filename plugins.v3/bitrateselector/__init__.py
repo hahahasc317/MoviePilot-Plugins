@@ -61,7 +61,7 @@ class BitrateSelector(
         "并支持每天定时巡检媒体库低码集、自动触发订阅搜索洗版。"
     )
     plugin_icon = ""
-    plugin_version = "2.1.1"
+    plugin_version = "2.2.0"
     plugin_label = "下载管理"
     plugin_author = "hahahasc317"
     plugin_config_prefix = "bitrateselector_"
@@ -83,6 +83,7 @@ class BitrateSelector(
     _recover_failed_episodes = False
     _decision_audit = False
     _skip_verified_duplicates = False
+    _skip_imported_submissions = False
     _inspect_spacing = 0
     _inspect_stop = None
     _decisions = None
@@ -176,8 +177,10 @@ class BitrateSelector(
         self._recover_failed_episodes = config.get("recover_failed_episodes") is True
         self._decision_audit = config.get("decision_audit") is True
         self._skip_verified_duplicates = config.get("skip_verified_duplicates") is True
+        self._skip_imported_submissions = config.get("skip_imported_submissions") is True
         self._decisions = Decisions() if self._decision_audit else None
-        self._duplicate_probe = ProbeBudget() if self._decision_audit or self._skip_verified_duplicates else None
+        if self._decision_audit or self._skip_verified_duplicates or self._skip_imported_submissions:
+            self._duplicate_probe = ProbeBudget()
         self._inspect_stop = threading.Event()
         try:
             self._inspect_spacing = min(30, max(0, int(config.get("inspect_spacing") or 0)))
@@ -524,14 +527,16 @@ class BitrateSelector(
         form[0]["content"].insert(-1, {
             "component": "VRow",
             "content": [
-                {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{
+                {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{
                     "component": kind,
                     "props": {"model": key, "label": label, "hint": hint, "persistent-hint": True,
                               **({"type": "number", "min": 0, "max": 30} if kind == "VTextField" else {})},
                 }]}
                 for kind, key, label, hint in (
                     ("VSwitch", "decision_audit", "记录洗版判定",
-                     "显示提升比例、重复选集证据和疑似同名冲突。支持时在提交前用真实任务标识再复核一次，只记录。"),
+                     "显示提升比例、重复选集证据和疑似同名冲突。单独开启只记录，不改变下载。"),
+                    ("VSwitch", "skip_imported_submissions", "跳过已全部入库的同任务提交",
+                     "提交前核实同一订阅、真实种子标识、已完成选集和当前入库文件。手动、下载中、补缺及部分重合整组放行。"),
                     ("VSwitch", "skip_verified_duplicates", "跳过已核实的重复选集",
                      "仅作用于分集洗版。核实下载器的已选文件与同一订阅任务，不影响补缺。建议先只记录。"),
                     ("VTextField", "inspect_spacing", "巡检搜索最小间隔（秒）",
@@ -555,6 +560,7 @@ class BitrateSelector(
             "recover_failed_episodes": False,
             "decision_audit": False,
             "skip_verified_duplicates": False,
+            "skip_imported_submissions": False,
             "inspect_spacing": 0,
         }
         return form, defaults
@@ -576,7 +582,7 @@ class BitrateSelector(
             },
             *self._patch_status_page(),
             *([{"component": "VAlert", "props": {
-                "type": "info", "variant": "tonal", "title": "提交复核与同名提示（只读）",
+                "type": "info", "variant": "tonal", "title": "提交复核与同名提示",
                 "text": audit.digest(),
             }}] if audit else []),
             *([{"component": "VAlert", "props": {
@@ -599,6 +605,9 @@ class BitrateSelector(
             1 for records in demotions.values() for rec in records.values() if rec.get("ts")
         )
         rows.append(f"巡检降级待洗：{pending} 集")
+        if self._skip_imported_submissions:
+            rows.append("已启用同任务全组已入库去重" if getattr(ChainEventType, "ResourceSubmit", None)
+                        else "宿主缺少提交事件，未启用全组已入库去重")
         broken = any(state != "active" for state in (self._patch_status or {}).values())
         return [
             {
@@ -618,6 +627,7 @@ class BitrateSelector(
             self._inspect_stop.set()
         self._decisions = None
         self._duplicate_probe = None
+        self._skip_imported_submissions = False
         self._remove_wash_patch()
         self._runtime_cache = {}
         self._libdur_cache = {}
@@ -733,14 +743,17 @@ class BitrateSelector(
 
     @_on_submit
     def on_resource_submit(self, event: Event) -> None:
-        """订阅下载在真实哈希可用时再比对一次，不取消、重排或变更选集。"""
+        """订阅下载在真实哈希可用时复核，不拆分、重排或改写选集。"""
         audit = self._decisions
-        if not self._enabled or not self._wash_enabled or not audit:
+        skip = self._skip_imported_submissions
+        if not self._enabled or not self._wash_enabled or not (audit or skip):
             return
         try:
-            proof = submitted(self._duplicate_probe, event.event_data, self._library_root)
-            if proof:
+            proof = submitted(self._duplicate_probe, event.event_data, self._library_root, skip_imported=skip)
+            if proof and audit:
                 audit.record(*proof)
+            elif proof and event.event_data.cancel:
+                logger.info("码率优选：" + event.event_data.reason)
         except Exception:
             logger.debug("码率优选：提交复核条件不足，继续原有流程")
 
