@@ -138,6 +138,74 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(report["generation"], {"events": 4, "pairs": 1})
         self.assertNotIn("private", str(report))
 
+    @staticmethod
+    def scrape(second, message, day=20):
+        return f"【INFO】2025-01-{day:02d} {second},451 [-] - scraping.py - {message}\n"
+
+    def test_scrape_checks_and_file_saves_count_separately_across_logs(self):
+        (self.folder / "moviepilot.log.1").write_text(
+            self.scrape("20:59:59", "开始刮削：/private/a.strm ...", 19)
+            + self.scrape("21:00:00", "开始刮削：/private/a.strm ...", 19)
+            + self.scrape("21:00:05", "已保存文件：/private/a.nfo", 19)
+            + self.scrape("21:00:06", "已通过硬链接保存图片：/private/a.jpg", 19), encoding="utf-8")
+        (self.folder / "moviepilot.log").write_text(
+            self.scrape("21:04:01", "开始刮削：/private/a.strm ...", 19)
+            + self.scrape("21:02:00", "开始刮削：/private/a.strm ...", 19)
+            + self.scrape("01:02:00", "开始刮削：/other/a.strm ...")
+            + self.scrape("01:10:05", "已保存文件：/private/a.nfo")
+            + self.scrape("01:10:06", "已保存图片：/private/a.jpg")
+            + self.scrape("01:10:07", "已保存图片：/private/b.PNG")
+            + self.scrape("21:00:00", "开始刮削：/private/b.strm ..."), encoding="utf-8")
+        info = daily.collect(self.path, self.now)
+        self.assertTrue(info["covered"])
+        self.assertEqual(info["scraping"], dict(scan=4, paths=2, near=1, nfo=2, image=3, repeat_saves=2,
+                                               limited=False))
+        msg = daily.summary(info, {}, {}, {})
+        self.assertIn("2 个 STRM 路径共检查 4 次", msg)
+        self.assertIn("同路径再次保存 2 次", msg)
+        self.assertNotIn("private", str(info) + msg)
+        self.assertNotIn("a.strm", str(info) + msg)
+        self.assertIsNone(info["generation"])
+
+    def test_scrape_rejects_other_modules_malformed_and_partial_actions(self):
+        lines = [self.scrape("13:30:30", message) for message in (
+            "开始刮削目录 /private/a.strm ...", "开始刮削：https://invalid.example/a.strm",
+            "已保存图片：/private/a.nfo", "已保存文件：/private/a.strm", "已保存文件：/private/a.nfo 失败",
+            "已保存图片：/private/a.jpg?key=private", "已保存文件：" + "/" + "x"*8192 + ".nfo",
+            "开始刮削：/private/a.strm 刮削完成", "已保存图片：//host/a.jpg", "开始刮削：/x.mkv")]
+        lines.append(self.scrape("13:30:30", "已保存文件：/a.nfo").replace("scraping.py", "other.py"))
+        lines.append(self.scrape("25:30:30", "已保存文件：/a.nfo", 19))
+        lines.append(self.scrape("13:30:30", "已保存文件：/a.nfo").replace("INFO", "ERROR"))
+        path = self.folder / "moviepilot.log"
+        path.write_bytes("".join(lines).encode() + self.scrape("12:00:00", "开始刮削：/a.strm").encode()
+                         .replace(b"/a.", b"/\xff."))
+        info = daily.collect(self.path, self.now)
+        self.assertIsNone(info["scraping"])
+        self.assertNotIn("可见刮削日志", daily.summary(info, {}, {}, {}))
+
+    def test_scrape_limit_never_drops_later_errors(self):
+        (self.folder / "moviepilot.log").write_text(
+            self.scrape("13:00:02", "开始刮削：/s/w.strm ...") * 4
+            + "【ERROR】2025-01-20 13:05:00 qbittorrent.py 添加种子出错：Conflict\n", encoding="utf-8")
+        with patch.object(daily, "_SCRAPE_LIMIT", 2):
+            info = daily.collect(self.path, self.now)
+        self.assertEqual(info["scraping"]["scan"], 2)
+        self.assertEqual(info["scraping"]["near"], 1)
+        self.assertTrue(info["scraping"]["limited"])
+        self.assertEqual(info["errors"], {"add_conflict": 1, "add_error": 1})
+        self.assertIn("已达统计上限", daily.summary(info, {}, {}, {}))
+        info.pop("scraping")
+        self.assertNotIn("可见刮削日志", daily.summary(info, {}, {}, {}))
+
+    def test_same_path_across_midnight_is_a_recheck_without_any_save(self):
+        (self.folder / "moviepilot.log").write_text(
+            self.scrape("23:59:55", "开始刮削：/Series 2/正片.strm ...", 19)
+            + self.scrape("00:00:05", "开始刮削：/Series 2/正片.strm ...")
+            + self.scrape("00:00:06", "正片.strm 刮削完成"), encoding="utf-8")
+        info = daily.collect(self.path, self.now)
+        self.assertEqual(info["scraping"], dict(scan=2, paths=1, near=1, nfo=0, image=0, repeat_saves=0,
+                                               limited=False))
+
     def site_rows(self):
         future = self.now + timedelta(minutes=17, seconds=9)
         stamp = future.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")

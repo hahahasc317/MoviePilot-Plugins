@@ -17,6 +17,13 @@ STAMP = "%Y-%m-%d %H:%M:%S"
 _EVENT = re.compile(rb"^(?:\xef\xbb\xbf)?(?:\xe3\x80\x90|\[)(?:ERROR|CRITICAL|FATAL)(?:\xe3\x80\x91|\])\s*(\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d)")
 _URL = re.compile(r"https?://[^/\s?#]+", re.I)
 LIMIT = 48 * 1024 * 1024
+_SCRAPE_LIMIT = 32768
+_SCRAPE = re.compile(
+    r"^\ufeff?(?:【INFO】|\[INFO\])\s*(\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d)"
+    r"(?:[,.][0-9]{1,6})?(?:\s+\[[^\]\r\n]{0,128}\])?\s+(?:-\s+)?scraping\.py\s+-\s+"
+    r"(开始刮削|已保存文件|已(?:通过硬链接)?保存图片)[:：]\s*"
+    r"(/(?!/)[^\r\n\x00]+\.(strm|nfo|jpe?g|png|webp))(?: \.\.\.)?\s*$", re.I
+)
 
 
 def _host(value):
@@ -26,14 +33,60 @@ def _host(value):
         return None
 
 
+def _scrape_event(line, start, end):
+    """只接受宿主刮削模块明确记录的本地文件事件，路径摘要只用于本轮内存统计。"""
+    try:
+        match = _SCRAPE.fullmatch(line.decode("utf-8"))
+        if not match:
+            return None
+        stamp = match[1].replace("T", " ")
+        if not start <= stamp < end:
+            return None
+        when = datetime.fromisoformat(stamp)
+    except (UnicodeError, ValueError):
+        return None
+    verb, path, ext = match[2], match[3], match[4].lower()
+    if verb == "开始刮削" and ext == "strm":
+        kind = "scan"
+    elif verb == "已保存文件" and ext == "nfo":
+        kind = "nfo"
+    elif verb.endswith("保存图片") and ext in ("jpg", "jpeg", "png", "webp"):
+        kind = "image"
+    else:
+        return None
+    return kind, hashlib.sha256(path.encode("utf-8")).digest(), when
+
+
+def _scrape_summary(events, limited):
+    if not events:
+        return None
+    # 先按类型、路径和时间排序，兼容日志轮转、交错写入及同秒重复检查。
+    counts = dict(scan=0, paths=0, near=0, nfo=0, image=0, repeat_saves=0, limited=limited)
+    previous = None
+    for event in sorted(events):
+        kind, _, stamp = event
+        counts[kind] += 1
+        if previous is not None and event[:2] == previous[:2]:
+            if kind == "scan":
+                counts["near"] += int((stamp - previous[2]).total_seconds() <= 120)
+            else:
+                counts["repeat_saves"] += 1
+        elif kind == "scan":
+            counts["paths"] += 1
+        previous = event
+    return counts
+
+
 def logs(folder, start, end, hosts):
     """最多读取 48 MiB。一个 RSS 请求常记录两条错误，仅计请求端一条。"""
     totals = Counter()
     rss = Counter()
+    events = []
+    limited = False
     oldest = None
     remaining = LIMIT
     if folder.resolve() != folder:
-        return {}, {}, False
+        return {}, {}, False, None
     for i in range(12):
         file = folder / ("moviepilot.log" + (f".{i}" if i else ""))
         try:
@@ -57,6 +110,13 @@ def logs(folder, start, end, hosts):
                         need_stamp = False
                         stamp = hit[0].decode().replace("T", " ")
                         oldest = min(oldest or stamp, stamp)
+                if len(line) <= 8192 and b"scraping.py" in line[:256]:
+                    event = _scrape_event(line, start, end)
+                    if event:
+                        if len(events) < _SCRAPE_LIMIT:
+                            events.append(event)
+                        else:
+                            limited = True
                 match = _EVENT.match(line)
                 if not match or not start <= match[1].decode().replace("T", " ") < end:
                     continue
@@ -79,7 +139,7 @@ def logs(folder, start, end, hosts):
                         totals["add_conflict"] += 1
         if not remaining or (oldest and oldest <= start):
             break
-    return dict(totals), dict(rss), bool(oldest and oldest <= start)
+    return dict(totals), dict(rss), bool(oldest and oldest <= start), _scrape_summary(events, limited)
 
 
 _GENERATION = re.compile(r"【(监控生活事件|监控整理STRM生成)】生成\s*STRM\s*文件成功[:：]\s*(/.*\.strm)\s*$", re.I)
@@ -269,9 +329,9 @@ def collect(path: Path, now=None):
                 hosts[host] = None if host in hosts else number
         labels = _site_labels(db, affected | set(hosts.values()))
     latency = int((time.monotonic()-begin)*1000)
-    errors, rss, covered = logs(path.parent/"logs", *window, hosts)
+    errors, rss, covered, scraping = logs(path.parent/"logs", *window, hosts)
     return dict(time=window[1], downloads=downloads, subscriptions=subs, repeated=repeated,
-                same_as_last=same_as_last, changed=changed,
+                same_as_last=same_as_last, changed=changed, scraping=scraping,
                 transfers=transfers, success=success, database=path.stat().st_size, query_ms=latency,
                 budget=budgets, deferred_sites=deferred, generation=paired_events(path.parent/"logs"/"plugins", *window),
                 site_names={str(k): labels[str(k)] for k in set(rss) | affected
@@ -306,6 +366,12 @@ def summary(data, old, sweep, completion):
     if data.get("generation"):
         gen = data["generation"]
         lines.append(f"可见 STRM 生成事件 {gen['events']} 条，其中两种监控在两分钟内处理同一路径 {gen['pairs']} 对")
+    if data.get("scraping"):
+        s = data["scraping"]
+        scope = "可见刮削日志（已达统计上限）" if s["limited"] else "可见刮削日志"
+        lines.append(f"{scope}中，{s['paths']} 个 STRM 路径共检查 {s['scan']} 次，"
+                     f"其中两分钟内同路径再次检查 {s['near']} 次。"
+                     f"保存 NFO {s['nfo']} 次、图片 {s['image']} 次，同路径再次保存 {s['repeat_saves']} 次。")
     if "source_problems" in data:
         issues = data["source_problems"]
         if issues is None:
