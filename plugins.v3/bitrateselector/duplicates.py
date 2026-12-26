@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import threading
 import time
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 from . import samepack
@@ -81,10 +82,14 @@ def _episodes(code):
     return result
 
 
-def _history(db, sub, context, mid, season):
+def _history(db, sub, context, mid, season, resolved=None):
     """只采信 downloadtask 当前关联的那一条订阅记录。历史重复登记本身不证明下载成功。"""
     torrent = context.torrent_info
     digest = _candidate_hash(torrent)
+    if resolved:
+        if digest and digest != resolved:
+            return None
+        digest = resolved
     rss = None
     if not digest:
         candidate = samepack._candidate(sub, context)
@@ -121,6 +126,8 @@ def _history(db, sub, context, mid, season):
     if (recorded.get("subscription_id") != sub.id or recorded.get("best_version_full")
             or not note.get("source", "").startswith("Subscribe|")
             or (rss and rss[1] != downloader)):
+        return None
+    if resolved and json.loads(note["source"].split("|", 1)[1]).get("id") != sub.id:
         return None
     requested = getattr(sub, "downloader", None)
     if requested and requested != downloader:
@@ -196,7 +203,7 @@ def _imported(files, root, mid, season, digest, downloader):
     return found
 
 
-def check(probe, sub, context, episodes, root):
+def check(probe, sub, context, episodes, root, *, resolved=None):
     """返回可跳过的分集集合以及可公开展示的判断依据。"""
     if not episodes:
         return set(), ""
@@ -210,7 +217,7 @@ def check(probe, sub, context, episodes, root):
             return set(), "媒体或季号证据不足"
         with closing(readonly(samepack._CONFIG / "user.db")) as db:
             db.execute("PRAGMA busy_timeout=80")
-            history = _history(db, sub, context, mid, season)
+            history = _history(db, sub, context, mid, season, resolved)
         if not history:
             return set(), "无唯一匹配任务"
         digest, downloader, recorded, source = history
@@ -248,3 +255,47 @@ def check(probe, sub, context, episodes, root):
     except Exception:
         # 插件接口、下载器和 SQLite 任一不可用时，绝不能连带影响原有洗版与补集判定。
         return set(), "核验条件不足"
+
+
+def submitted(probe, data, root):
+    """宿主完成解析后再核对真实任务。只读诊断，不修改事件或订阅，也不保存标识。"""
+    if (not probe or getattr(data, "cancel", False) or getattr(data, "user_specified", True)
+            or not isinstance(data.origin, str) or not data.origin.startswith("Subscribe|")
+            or len(data.origin) > 16384):
+        return None
+    sid = json.loads(data.origin.split("|", 1)[1]).get("id")
+    if type(sid) is not int or sid < 1:
+        return None
+    hashes = data.hashes
+    if (not isinstance(hashes, (tuple, list)) or len(hashes) != 1
+            or not re.fullmatch("[0-9a-fA-F]{40}", hashes[0])):
+        return None
+    digest = hashes[0].lower()
+    ctx = data.context
+    season = getattr(ctx.meta_info, "begin_season", None)
+    mid = tmdb_id(ctx.media_info)
+    requested = data.episodes
+    if (not mid or type(season) is not int or season <= 0
+            or getattr(ctx.meta_info, "end_season", None) not in (None, season)
+            or getattr(ctx, "episode_group", None) or getattr(ctx.media_info, "episode_group", None)
+            or not isinstance(requested, (set, frozenset)) or not 1 <= len(requested) <= 1000
+            or any(type(n) is not int or not 1 <= n <= 99999 for n in requested)):
+        return None
+    if _candidate_hash(ctx.torrent_info) not in (None, digest):
+        return None
+    # 只核对有同任务历史的分集订阅。_history 再查当前归属、下载器及订阅状态。
+    with closing(readonly(samepack._CONFIG / "user.db")) as db:
+        db.execute("PRAGMA busy_timeout=80")
+        if not db.execute("SELECT 1 FROM downloadtask WHERE download_hash IN (?,?) LIMIT 1",
+                          (digest, digest.upper())).fetchone():
+            return None
+    sub = SimpleNamespace(id=sid, season=season, media_id=mid, media_source="themoviedb",
+                          best_version=True, downloader=getattr(data, "downloader", None))
+    verified, reason = check(probe, sub, ctx, requested, root, resolved=digest)
+    if verified == requested:
+        outcome = "全部目标集已有证据"
+    elif verified:
+        outcome = f"部分重合 {len(verified)}/{len(requested)} 集"
+    else:
+        outcome = "不能确认重复"
+    return sub, f"提交复核 {outcome}。{reason}。只记录，未取消提交"

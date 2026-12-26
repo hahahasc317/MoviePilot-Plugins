@@ -78,6 +78,26 @@ class DailyTests(unittest.TestCase):
         info = daily.collect(self.path, self.now)
         self.assertIsNone(info["budget"])
         self.assertFalse(info["covered"])
+
+    def test_private_site_labels_and_separate_issue_counts(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute("ALTER TABLE site ADD COLUMN name")
+            db.execute("UPDATE site SET name='示例站'")
+            db.execute("INSERT INTO site VALUES (9,'https://feed2.invalid',1,'https://unsafe.invalid/token')")
+            self.assertEqual(daily._site_labels(db,{8,9}), {"8": "示例站"})
+        info = daily.collect(self.path, self.now)
+        self.assertEqual(info["site_names"], {"8": "示例站"})
+        output = daily.summary(info, {}, {}, dict(video_alerts=2, metadata_alerts=3, other_versions=4))
+        self.assertNotIn("示例站", output)
+        self.assertIn("入库链路待核 2", output)
+        self.assertIn("仅资料 3", output)
+        self.assertIn("4 个文件", output)
+        info["source_problems"] = dict(missing=1, error=2, limited=False, details=["private"])
+        summary = daily.summary(info, {}, {}, {})
+        self.assertIn("源文件缺失 1 个", summary)
+        self.assertNotIn("private", summary)
+        info["source_problems"] = None
+        self.assertIn("查询未完成", daily.summary(info, {}, {}, {}))
         self.assertFalse(info["errors"])
 
     def test_two_monitors_one_path(self):

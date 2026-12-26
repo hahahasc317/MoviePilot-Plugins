@@ -92,7 +92,7 @@ class WashMixin:
                 f"要求超过 {effective_margin:.0%}，"
                 + ("达到提升要求" if candidate_mbps > effective_baseline * (1 + effective_margin)
                    else "未达到提升要求")
-            ))
+            ), routine=candidate_mbps <= effective_baseline * (1 + effective_margin))
             if candidate_mbps > effective_baseline * (1 + effective_margin):
                 low = self._low_seeders(context)
                 if low is not None:
@@ -121,13 +121,13 @@ class WashMixin:
         context.allowed_episodes = set(interested)
         return True
 
-    def _log_decision(self, subscribe, render):
+    def _log_decision(self, subscribe, render, routine=False):
         audit = self._decisions
         if audit is not None:
             try:
                 message = render()
                 if message:
-                    audit.record(subscribe, message)
+                    audit.record(subscribe, message, routine=routine)
             except Exception:
                 # 诊断字段异常不能触发外层优先级回退。
                 logger.debug("码率优选：本次候选缺少诊断数据")
@@ -339,7 +339,7 @@ class WashMixin:
             target_episodes.intersection(map(int, selected_episodes)) if selected_episodes else target_episodes,
             set(washable_eps), set(pending_new), repeated, set(floor_blocked), seed_blocked, episode_baselines,
             baseline_sources, candidate_mbps, candidate_source, margin,
-        ))
+        ), routine=not (interested or repeated or floor_blocked or seed_blocked or skipped_known))
         self._mark_wash_candidate(context, washable_eps)
         if interested:
             episode_range = (

@@ -152,6 +152,20 @@ def _budget(db):
         return None
 
 
+def _site_labels(db, numbers):
+    """仅在本机详情页关联异常站点。不存网址、密钥、账号、长数字串或自由文本。"""
+    result = {}
+    try:
+        for number, name in db.execute("SELECT id,name FROM site WHERE is_active=1"):
+            if (number in numbers and isinstance(name, str)
+                    and re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9 _-]{1,24}", name)
+                    and not re.search(r"\d{6}|[a-zA-Z0-9]{16}", name)):
+                result[str(number)] = name.strip()
+    except sqlite3.Error:
+        pass
+    return result
+
+
 def collect(path: Path, now=None):
     if not path.is_file() or path.resolve() != path:
         raise ValueError("未找到主库")
@@ -184,11 +198,14 @@ def collect(path: Path, now=None):
             host = _host(url)
             if host:
                 hosts[host] = None if host in hosts else number
+        labels = _site_labels(db, {r[0] for r in budgets or []} | set(hosts.values()))
     latency = int((time.monotonic()-begin)*1000)
     errors, rss, covered = logs(path.parent/"logs", *window, hosts)
     return dict(time=window[1], downloads=downloads, subscriptions=subs, repeated=repeated,
                 transfers=transfers, success=success, database=path.stat().st_size, query_ms=latency,
-                budget=budgets, generation=paired_events(path.parent/"logs"/"plugins", *window), errors=errors, rss=rss, covered=covered)
+                budget=budgets, generation=paired_events(path.parent/"logs"/"plugins", *window),
+                site_names={str(k): labels[str(k)] for k in set(rss) | {r[0] for r in budgets or []}
+                            if str(k) in labels}, errors=errors, rss=rss, covered=covered)
 
 
 def summary(data, old, sweep, completion):
@@ -200,6 +217,11 @@ def summary(data, old, sweep, completion):
     if completion:
         lines.append(f"入库对账 {completion.get('time', '')}，待复查 {completion.get('waiting', 0)}，"
                      f"未解除提醒 {completion.get('alerts', 0)}，本轮证据不足 {completion.get('incomplete', 0)}")
+        if "video_alerts" in completion:
+            lines.append(f"其中入库链路待核 {completion['video_alerts']} 个任务，"
+                         f"仅资料 {completion.get('metadata_alerts', 0)} 个，"
+                         f"上次提醒待重核 {completion.get('unconfirmed', 0)} 个。"
+                         f"另有 {completion.get('other_versions', 0)} 个文件已核到同集其他版本。")
     if sweep and sweep.get("source") != "quick":
         line = f"最近全量扫描 {sweep.get('time', '')}，暂存发现 {sweep.get('findings', 0)}"
         link = sweep.get("links") or {}
@@ -211,6 +233,14 @@ def summary(data, old, sweep, completion):
     if data.get("generation"):
         gen = data["generation"]
         lines.append(f"可见 STRM 生成事件 {gen['events']} 条，其中两种监控在两分钟内处理同一路径 {gen['pairs']} 对")
+    if "source_problems" in data:
+        issues = data["source_problems"]
+        if issues is None:
+            lines.append("下载器异常任务查询未完成。")
+        elif issues["missing"] or issues["error"] or issues["limited"]:
+            scope = "前 100 个异常任务中" if issues["limited"] else ""
+            lines.append(f"下载器{scope}订阅源文件缺失 {issues['missing']} 个任务，"
+                         f"其他错误 {issues['error']} 个。源文件缺失不等于媒体库缺集。")
     errors = data["errors"]
     scope = "日志" if data["covered"] else "可见日志（覆盖不足 24 小时）"
     lines.append(f"{scope}中 RSS 请求异常 {errors.get('rss', 0)}，提交限流 {errors.get('limited', 0)}，"

@@ -30,7 +30,13 @@ from .selection import SelectionMixin
 from .estimation import EstimationMixin
 from .cleanup import CleanupMixin
 from .decision import Decisions
-from .duplicates import ProbeBudget
+from .duplicates import ProbeBudget, submitted
+
+
+def _on_submit(fn):
+    """旧宿主没有资源提交事件，保留原有下载事件处理。"""
+    event = getattr(ChainEventType, "ResourceSubmit", None)
+    return eventmanager.register(event)(fn) if event is not None else fn
 
 
 
@@ -55,7 +61,7 @@ class BitrateSelector(
         "并支持每天定时巡检媒体库低码集、自动触发订阅搜索洗版。"
     )
     plugin_icon = ""
-    plugin_version = "2.0.0"
+    plugin_version = "2.1.0"
     plugin_label = "下载管理"
     plugin_author = "hahahasc317"
     plugin_config_prefix = "bitrateselector_"
@@ -525,7 +531,7 @@ class BitrateSelector(
                 }]}
                 for kind, key, label, hint in (
                     ("VSwitch", "decision_audit", "记录洗版判定",
-                     "显示提升比例、重复选集证据和疑似同名冲突。只开启记录不会改变结果。"),
+                     "显示提升比例、重复选集证据和疑似同名冲突。支持时在提交前用真实任务标识再复核一次，只记录。"),
                     ("VSwitch", "skip_verified_duplicates", "跳过已核实的重复选集",
                      "仅作用于分集洗版。核实下载器的已选文件与同一订阅任务，不影响补缺。建议先只记录。"),
                     ("VTextField", "inspect_spacing", "巡检搜索最小间隔（秒）",
@@ -569,6 +575,10 @@ class BitrateSelector(
                 },
             },
             *self._patch_status_page(),
+            *([{"component": "VAlert", "props": {
+                "type": "info", "variant": "tonal", "title": "提交复核与同名提示（只读）",
+                "text": audit.digest(),
+            }}] if audit else []),
             *([{"component": "VAlert", "props": {
                 "type": "info", "variant": "tonal", "title": "近期洗版判断（最近 10 条）",
                 "text": "\n".join(audit.page()) or "暂无判定记录",
@@ -720,6 +730,19 @@ class BitrateSelector(
             self._veto_low_bitrate(data, ctx)
         if self._enabled and self._wash_enabled and not data.cancel:
             self._record_wash_baseline(data)
+
+    @_on_submit
+    def on_resource_submit(self, event: Event) -> None:
+        """订阅下载在真实哈希可用时再比对一次，不取消、重排或变更选集。"""
+        audit = self._decisions
+        if not self._enabled or not self._wash_enabled or not audit:
+            return
+        try:
+            proof = submitted(self._duplicate_probe, event.event_data, self._library_root)
+            if proof:
+                audit.record(*proof)
+        except Exception:
+            logger.debug("码率优选：提交复核条件不足，继续原有流程")
 
     @staticmethod
     def _as_attr_obj(value: Any) -> Any:

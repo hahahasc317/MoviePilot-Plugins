@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import threading
 import time
 import os
@@ -36,7 +37,7 @@ class VarietyPurifier(_PluginBase):
         "被拦文件保留在下载目录不影响做种。"
     )
     plugin_icon = ""
-    plugin_version = "1.4.0"
+    plugin_version = "1.5.0"
     plugin_author = "hahahasc317"
     plugin_config_prefix = "varietypurifier_"
     plugin_order = 16
@@ -332,6 +333,19 @@ class VarietyPurifier(_PluginBase):
             page.append({"component": "VAlert", "props": {
                 "type": "info", "title": "本次启动以来的分季判断（最近 20 个不同结果）",
                 "text": "\n".join(reversed(observations[-20:])) or "暂无命中。"}})
+            if self._segment_review:
+                try:
+                    review = seasons.recent_variants(self._season_rules)
+                except (OSError, ValueError, TypeError, sqlite3.Error):
+                    review = None
+                if review is None:
+                    page.append({"component": "VAlert", "props": {
+                        "type": "info", "text": "本次未能核对历史分季标记，现有过滤规则不受影响。"}})
+                elif review:
+                    page.append({"component": "VAlert", "props": {
+                        "type": "warning", "title": f"已整理的分集含附加内容标记 · {len(review)} 项",
+                        "text": "取近 1000 条成功剧集记录中每集最后一次的源文件名。仅供核对，未修改订阅或文件。\n"
+                        + "\n".join(review[:20])}})
         if self._segment_review:
             scope = "近 1000 条成功剧集整理记录及近期订阅候选"
             try:

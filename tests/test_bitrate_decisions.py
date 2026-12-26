@@ -74,6 +74,64 @@ class DuplicateAudit(unittest.TestCase):
         self.t.info_hash = ""
         self.assertFalse(self.found())
 
+    def event_data(self):
+        origin = 'Subscribe|' + json.dumps({"id": self.sub.id})
+        note = dict(source=origin, subscription_download={"subscription_id":self.sub.id})
+        with closing(sqlite3.connect(self.fx.main)) as db:
+            db.execute("UPDATE downloadhistory SET note=?", (json.dumps(note),))
+            db.commit()
+        self.t.info_hash = None
+        return NS(origin=origin, context=self.ctx, user_specified=False, cancel=False,
+                  downloader="client", hashes=[self.fx.digest.upper()], episodes={5,8})
+
+    def test_just_before_submit_only_reports_proven_episodes(self):
+        data = self.event_data()
+        self.plugin._enabled = self.plugin._wash_enabled = True
+        self.plugin._skip_verified_duplicates = True
+        self.plugin.on_resource_submit(NS(event_data=data))
+        self.assertFalse(data.cancel)
+        self.assertIn("全部目标集已有证据", self.audit.digest())
+        data.episodes.add(11)
+        self.plugin.on_resource_submit(NS(event_data=data))
+        self.assertIn("部分重合 2/3 集", self.audit.digest())
+        self.assertEqual(data.episodes, {5,8,11})
+        self.assertNotIn(self.fx.digest, self.audit.digest().lower())
+        self.assertNotIn("example.org", self.audit.digest())
+        self.assertIsNone(self.t.info_hash)
+
+    def test_submit_excludes_manual_mixed_and_bad_identities(self):
+        data = self.event_data()
+        for key, value in (("origin","Manual"), ("user_specified",True), ("cancel", True),
+                           ("hashes", []), ("hashes",[self.fx.digest,"c"*64]), ("hashes",["bad"]),
+                           ("episodes",set()), ("episodes",{True}), ("episodes",{0})):
+            event = NS(**{**vars(data), key:value})
+            self.assertIsNone(duplicates.submitted(self.probe,event,self.fx.root), key)
+        self.t.info_hash = "c"*40
+        self.assertIsNone(duplicates.submitted(self.probe,data,self.fx.root))
+        self.probe.fetch.assert_not_called()
+
+    def test_submit_rechecks_owner_and_episode_selection(self):
+        data = self.event_data()
+        data.episodes = {23}
+        sub, text = duplicates.submitted(self.probe,data,self.fx.root)
+        self.assertIn("不能确认重复", text)
+        self.probe.fetch.assert_not_called()
+        data.episodes = {5}
+        data.origin = 'Subscribe|{"id":98765}'
+        self.assertIn("不能确认重复",duplicates.submitted(self.probe,data,self.fx.root)[1])
+        self.probe.fetch.assert_not_called()
+
+    def test_submit_unavailable_never_cancels(self):
+        data = self.event_data()
+        self.plugin._enabled = self.plugin._wash_enabled = True
+        self.probe.fetch.side_effect = RuntimeError("credential")
+        self.plugin.on_resource_submit(NS(event_data=data))
+        self.assertIn("不能确认重复", self.audit.digest())
+        self.assertNotIn("credential", self.audit.digest())
+        data.origin = "Subscribe|bad"
+        self.plugin.on_resource_submit(NS(event_data=data))
+        self.assertFalse(data.cancel)
+
     def test_incomplete_same_title_evidence_only(self):
         self.t.info_hash = ""
         self.plugin._skip_verified_duplicates = True
@@ -217,6 +275,24 @@ class DuplicateAudit(unittest.TestCase):
 
 
 class DecisionsTest(unittest.TestCase):
+    def test_routine_log_suppression_cannot_hide_identity_or_submit_checks(self):
+        audit = decision.Decisions()
+        sub = make_subscribe()
+        with patch.object(decision.logger, "info") as log, patch.object(decision.time,"monotonic",return_value=0) as clock:
+            for n in range(15):
+                audit.record(sub, f"候选 {n}", routine=True)
+            self.assertEqual(log.call_count,1)
+            self.assertIn("候选 14",audit.page()[0])
+            audit.record(sub,"疑似同名冲突")
+            audit.record(sub,"提交复核 部分重合")
+            self.assertEqual(log.call_count,3)
+            clock.return_value = 901
+            audit.record(sub,"候选 14", routine=True)
+            self.assertEqual(log.call_count,4)
+            self.assertIn("疑似同名",audit.digest())
+            self.assertIn("提交复核 部分重合",audit.digest())
+            self.assertIn("合并普通日志 14",audit.digest())
+
     def test_configuration_defaults_and_reloading(self):
         plugin = make_plugin()
         form, defaults = plugin.get_form()

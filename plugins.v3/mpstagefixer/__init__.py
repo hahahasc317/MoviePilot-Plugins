@@ -41,7 +41,7 @@ class MPStageFixer(_PluginBase):
         "定时全量扫描并核验整理待复核任务。可选隔离已核实重复的单集 NFO、JPG 和 PNG，支持手动恢复。"
     )
     plugin_icon = ""
-    plugin_version = "1.5.1"
+    plugin_version = "1.6.0"
     plugin_author = "hahahasc317"
     plugin_config_prefix = "mpstagefixer_"
     plugin_order = 15
@@ -374,8 +374,14 @@ class MPStageFixer(_PluginBase):
         if self._daily_report:
             last = self.get_data(DAILY_KEY) or {}
             if last.get("summary"):
+                names = last.get("site_names") or {}
+                mapping = ("\n报告时的站点编号　" +
+                           "、".join(f"{key} {names[key]}" for key in sorted(names))) if names else ""
+                tasks = (last.get("source_problems") or {}).get("details") or []
+                if tasks:
+                    mapping += "\n" + "\n".join(tasks[:10])
                 content.append({"component": "VAlert", "props": {
-                    "type": "info", "title": "MoviePilot 每日运行报告", "text": last["summary"],
+                    "type": "info", "title": "MoviePilot 每日运行报告", "text": last["summary"] + mapping,
                 }})
         if self._completion_review:
             report = self.get_data(COMPLETION_KEY) or {}
@@ -383,7 +389,8 @@ class MPStageFixer(_PluginBase):
                 content.append({
                     "component": "VAlert",
                     "props": {
-                        "type": "warning" if report.get("alerts") or report.get("incomplete") else "info",
+                        "type": "warning" if report.get("video_alerts", report.get("alerts"))
+                        or report.get("unconfirmed") or report.get("incomplete") else "info",
                         "title": "下载完成后对账（只读）",
                         "text": self._completion_summary(report),
                     },
@@ -547,6 +554,12 @@ class MPStageFixer(_PluginBase):
             row = daily.collect(Path("/config/user.db"))
             sweep = self.get_data("last_full_summary") or self.get_data(REPORT_KEY) or {}
             current = self.get_data(COMPLETION_KEY) if self._completion_review else {}
+            if self._completion_review:
+                try:
+                    from . import receipts
+                    row["source_problems"] = receipts.source_problems(Path("/config/user.db"))
+                except Exception:
+                    row["source_problems"] = None
             row["summary"] = daily.summary(row, old, sweep, current or {})
             self.save_data(DAILY_KEY, row)
             if self._notify:
@@ -567,7 +580,17 @@ class MPStageFixer(_PluginBase):
             f"启用前完成的任务已汇总 {report.get('historical', 0)} 个，"
             f"其中 {report.get('historical_issues', 0)} 个文件存在待核项，仅统计。",
         ]
-        return "\n".join(lines + report.get("details", [])[:10])
+        if "video_alerts" in report:
+            lines.insert(1, f"近 7 天待核任务中，入库链路 {report['video_alerts']}，"
+                         f"仅资料 {report['metadata_alerts']}，上次提醒待重核 {report['unconfirmed']}。")
+            lines.append(f"同集另有在库版本 {report['other_versions']} 个文件。"
+                         f"本轮转入其他版本记录 {report['reclassified']} 个任务，"
+                         f"退出观察 {report['retired']} 个任务，均不计为原任务成功。")
+        lines.extend(report.get("details", [])[:10])
+        if report.get("version_details"):
+            lines.append("同集另有版本，原任务情况如下")
+            lines.extend(report["version_details"][:5])
+        return "\n".join(lines)
 
     def _safe_completion(self):
         if not (self._enabled and self._completion_review) or not COMPLETION_LOCK.acquire(blocking=False):
@@ -587,7 +610,9 @@ class MPStageFixer(_PluginBase):
             logger.info(f"MPStageFixer：下载对账 {report['checked']} 个任务，"
                         f"待核 {report['alerts']}，证据不足 {report['incomplete']}")
             if self._notify and notices:
-                self.post_message(mtype=None, title="下载已完成，请核对入库情况",
+                title = ("入库资料待补" if all(line.startswith("【资料】") for line in notices)
+                         else "下载已完成，请核对入库情况")
+                self.post_message(mtype=None, title=title,
                                   text="\n".join(notices) + "\n仅提醒，未改动任务或媒体。")
         except Exception as err:
             # 网络异常有时带有 API 地址、凭据或下载路径，不转发原始文本。

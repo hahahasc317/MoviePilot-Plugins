@@ -362,6 +362,47 @@ class SeasonalRulesTest(unittest.TestCase):
         self.configure("123456 2 audit extra")
         self.assertFalse(intercept("Show.S02E03.Extra.mkv", False))
 
+    def test_season_marker_does_not_confuse_exclusion_or_bonus_tracks(self):
+        for tag in ("正片】【＋【加码版】", "【正片】+【Extra】", "【Extra】＆【正片】",
+                    "正片附带加码版", "不包含 Extra", "不帶加碼版", "Without.Extra",
+                    "No-Extra", "Extra.Subtitles", "Extra.Audio", "Extra 字幕"):
+            self.assertFalse(self.download(_season_ctx("Show.S02E03." + tag)), tag)
+        self.assertTrue(self.download(_season_ctx("Show.S02E03.Extra.1080p")))
+
+    def test_unavailable_history_does_not_block_display(self):
+        self.configure("123456 2 filter extra", review=True)
+        with patch.object(seasons, "recent_variants", side_effect=sqlite3.OperationalError):
+            self.assertIn("未能核对",str(self.plugin.get_page()))
+        with patch.object(seasons, "recent_variants", return_value=["TMDB 123456 S02E03 · extra"]):
+            self.assertIn("S02E03 · extra",str(self.plugin.get_page()))
+
+    def test_latest_success_in_scope_and_not_the_largest_row_id(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dbfile = Path(tmpdir).resolve() / "db.sqlite"
+            db = sqlite3.connect(dbfile)
+            try:
+                db.execute("""CREATE TABLE transferhistory (id INTEGER PRIMARY KEY,media_id,seasons,
+                    episodes,src,dest,media_source,type,status,episode_group,category,date,episode_part,
+                    episode_offset,episode_format,episode_detail)""")
+                db.executemany("""INSERT INTO transferhistory VALUES(?,'123456','S02',?,?,
+                    '/private','themoviedb','电视剧',?,?,'综艺',?,NULL,NULL,NULL,NULL)""", [
+                    (1,"E03","/Show.S02E03.第3期上.mkv",1,None,"2030-01-05"),
+                    (2,"E03","/Show.S02E03.Extra.第2期下.mkv",1,None,"2030-01-01"),
+                    (3,"E04","/Show.S02E04.Extra.mkv",1,None,"2030-01-02"),
+                    (4,"E04","/Show.S02E04.Main.mkv",0,None,"2030-01-03"),
+                    (5,"E05","/Show.S02E05.Extra.mkv",1,"custom","2030-01-03"),
+                    (6,"E06","/Show.S02E06-E09.Extra.mkv",1,None,"2030-01-03"),
+                    (7,"E07","/Show.S02E08.Extra.mkv",1,None,"2030-01-03"),
+                    (8,"E08","/Pack.Extra/Show.S02E08.mkv",1,None,"2030-01-03")])
+                db.commit()
+            finally:
+                db.close()
+            before = dbfile.read_bytes()
+            config, _ = seasons.rules("123456 2 filter extra")
+            self.assertEqual(seasons.recent_variants(config,dbfile),["TMDB 123456 S02E04 · extra"])
+            self.assertEqual(seasons.history(dbfile),{("123456",2,3,"第3期上")})
+            self.assertEqual(before,dbfile.read_bytes())
+
     def test_segment_conflict_only_shown_as_hint(self):
         self.configure("", review=True)
         self.assertIsNone(seasons.period("第2期上线预告"))

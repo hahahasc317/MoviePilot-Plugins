@@ -18,6 +18,30 @@ HOUR = 3600
 WINDOW = 7 * 86400
 MAX_TASKS = 24
 MAX_FILES = 250
+MAX_COMPLETED = 500
+
+
+class ChangedReceipt(ValueError):
+    """原版本的索引已变化，需要独立核实当前版本。"""
+
+
+class Findings(Counter):
+    """区分原任务入库、另有在库版本和仍有问题的文件。"""
+
+    def __init__(self):
+        super().__init__()
+        self.covered = Counter()
+        self.covered_name = ""
+        self.affected = []
+
+    def add(self, name, issue):
+        self[issue] += 1
+        self.affected.append(name)
+
+
+def metadata_only(detail):
+    parts = (detail or "").split("、")
+    return all(s.startswith("资料") for s in parts)
 
 
 def registered(raw):
@@ -90,30 +114,45 @@ def reconcile(db, torrent, downloader, files, verify, manual=False):
                 AND date>=datetime(?, 'unixepoch','localtime'))
         """
         args.append(torrent["added_on"])
-    records = db.execute(query + " ORDER BY id DESC LIMIT 1001", args).fetchall()
+    records = db.execute(query + " ORDER BY date DESC,id DESC LIMIT 1001", args).fetchall()
     if len(records) > 1000:
         raise ValueError("整理回执超限")
-    issues = Counter()
+    issues = Findings()
+    alternative = None if manual else getattr(type(verify), "alternative", None)
     for name, size in files:
         # 文件夹整理会以目录作为 src_path。
         prefixes = [str(p) for p in Path(name).parents if str(p) != "."]
         if any(_matches(src, name) or any(_matches(src, p) for p in prefixes) for src in active):
             return None
         matches = [r for r in records if _matches(r["src"], name)]
-        if not matches:
-            issues["缺少整理回执"] += 1
+        row = matches[0] if matches else None
+        changed = False
+        if not row:
+            issue = "缺少整理回执"
+        elif len({v["src"] for v in matches}) > 1:
+            issues.add(name, "来源待核")
             continue
-        row = matches[0]
-        if not row["status"]:
-            issues["整理失败"] += 1
+        elif not row["status"]:
+            issue = "整理失败"
+        elif (json.loads(row["src_fileitem"] or "{}") or {}).get("size") != size:
+            issues.add(name, "来源待核")
             continue
-        if (len({v["src"] for v in matches}) > 1
-                or (json.loads(row["src_fileitem"] or "{}") or {}).get("size") != size):
-            issues["来源待核"] += 1
-            continue
-        issue = verify(row, size)
+        else:
+            try:
+                issue = verify(row, size)
+            except ChangedReceipt:
+                changed, issue = True, "原版索引变化"
+        if issue in ("缺少整理回执", "整理失败", "缺少 STRM", "原版索引变化", "115 索引待核") and alternative:
+            result = alternative(verify, torrent, downloader, name, row)
+            if result is not None:
+                issues.covered[issue] += 1
+                if not issues.covered_name:
+                    issues.covered_name = name
+                issue, changed = result, False
+        if changed:
+            raise ChangedReceipt("原版已变更，当前版本待核")
         if issue:
-            issues[issue] += 1
+            issues.add(name, issue)
     return issues
 
 
@@ -132,6 +171,8 @@ def advance(old, now, completed, issues):
     if old.get("detail") != state["detail"]:
         # 从“待整理”转为“资料未齐”说明流程正在推进，再等一轮确认。
         state["first"] = now
+        if metadata_only(old.get("detail")) and not metadata_only(state["detail"]):
+            state["alert"] = False
     notify = not state["alert"] and now - completed >= HOUR and now - state["first"] >= HOUR // 4
     state["alert"] |= notify
     return state, notify
@@ -144,32 +185,47 @@ def _key(task):
 
 def collect(db, qb, verify, previous, manual, now, started=0):
     """每轮最多核对 24 个任务。轮换处理，保留已处理签名以减少重复查询。"""
-    state = {k: v for k, v in previous.items() if now - v["seen"] < WINDOW}
+    state = {k: dict(v) for k, v in previous.items() if now - v.get("completed", v["seen"]) < WINDOW}
     report = dict(checked=0, files=0, cleared=0, incomplete=0, metadata=0, pending=0,
-                  historical=0, historical_issues=0)
+                  historical=0, historical_issues=0, retired=0, reclassified=0)
     notices = []
     tasks = []
-    for task in qb.completed():
+    snapshot = qb.completed()
+    present = set()
+    for task in snapshot:
         digest = str(task.get("hash") or "").lower()
         complete = task.get("completion_on") or 0
         if (not HASH.fullmatch(digest) or not 0 < task.get("added_on", 0) <= complete
                 or task.get("progress") != 1 or not HOUR // 2 <= now - complete <= WINDOW):
             continue
         key = _key(task)
+        present.add(key)
         old = state.get(key, {})
+        old.pop("absent_since", None)
+        legacy_alert = bool(old.get("alert") and "completed" not in old)
+        if old and not legacy_alert:
+            old["completed"] = complete
         if digest in manual and (old.get("historical") or old.get("before_activation")):
             state.pop(key)
             old = {}
         if old.get("done") or (old and now - old["seen"] < 14 * 60):
             continue
-        if (old.get("retry_after", 0) > now and not old.get("alert")
-                and (digest in manual or not old.get("explicit"))):
-            continue
         if digest in manual or _subscription(db, qb.name, digest):
+            if (not legacy_alert and old.get("retry_after", 0) > now
+                    and (digest in manual) == bool(old.get("explicit"))):
+                continue
             tasks.append((key, task, digest in manual))
         else:
             # 取消手动登记、下载器归属改变后，撤下旧提示，不计为补齐。
             state.pop(key, None)
+    # 空响应和截断清单都不能证明任务已撤出。完整清单连续两轮缺席才退出提醒，
+    # 不计为成功入库，也不更改下载器和整理历史。
+    if present and len(snapshot) < MAX_COMPLETED:
+        for key in set(state) - present:
+            old = state[key]
+            if not old.get("done") and now - old.setdefault("absent_since", now) >= 14 * 60:
+                report["retired"] += int(bool(old.get("alert")))
+                state.pop(key)
     tasks.sort(key=lambda t: (not t[2] and t[1]["completion_on"] < started,
                               state.get(t[0], {}).get("seen", 0)))
     report["pending"] = max(0, len(tasks) - MAX_TASKS)
@@ -179,7 +235,8 @@ def collect(db, qb, verify, previous, manual, now, started=0):
             files = selected(qb.files(task["hash"]))
             if not files:
                 # 排到队首的非视频任务不能反复占用本轮额度。
-                state[key] = dict(old, seen=now, retry_after=now + 6 * HOUR,
+                state[key] = dict(old, seen=now, retry_after=now + 6 * HOUR, explicit=explicit,
+                                  completed=task["completion_on"], incomplete=True,
                                   before_activation=not explicit and task["completion_on"] < started)
                 continue
             issues = reconcile(db, task, qb.name, files, verify, explicit)
@@ -189,16 +246,26 @@ def collect(db, qb, verify, previous, manual, now, started=0):
             report["metadata"] += sum(v for k, v in (issues or {}).items() if k.startswith("资料"))
             if not explicit and task["completion_on"] < started:
                 # 旧任务只统计一次，避免升级或首次启用后推送历史积压。
-                state[key] = dict(seen=now, done=True, historical=True, issues=sum((issues or {}).values()))
+                state[key] = dict(seen=now, done=True, historical=True, completed=task["completion_on"],
+                                  issues=sum((issues or {}).values()))
                 continue
+            new["completed"] = task["completion_on"]
+            new["explicit"] = explicit
+            if issues is not None and issues.covered:
+                new["covered"] = dict(issues.covered)
+                new["coverage_label"] = linkreview._display(Path(issues.covered_name))
             if old.get("alert") and new.get("done"):
-                report["cleared"] += 1
+                report["reclassified" if new.get("covered") else "cleared"] += 1
             if not new.get("done"):
-                new["label"] = linkreview._display(Path(files[0][0]))
-                if len(files) > 1:
-                    new["label"] += f" 等 {len(files)} 个文件"
+                names = issues.affected if issues else []
+                new["label"] = linkreview._display(Path(names[0] if names else files[0][0]))
+                if len(names) > 1:
+                    new["label"] += f" 等 {len(names)} 个文件"
+                if new.get("alert") and issues and metadata_only(new.get("detail")):
+                    new["retry_after"] = now + 2 * HOUR
             if notify:
-                notices.append(f"{new['label']} · {new['detail']}")
+                kind = "资料" if metadata_only(new["detail"]) else "入库"
+                notices.append(f"【{kind}】{new['label']} · {new['detail']}")
             state[key] = new
         except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, RuntimeError):
             # 接口不支持、文件被更换或证据缺失，不宣称成功、失效或已恢复。
@@ -207,13 +274,25 @@ def collect(db, qb, verify, previous, manual, now, started=0):
             historical = not explicit and task["completion_on"] < started
             delay = 6 * HOUR if historical else min(3 * HOUR, 900 * 2**(failures-1))
             state[key] = dict(old, seen=now, incomplete=True, failures=failures,
-                              retry_after=now + delay, explicit=explicit, before_activation=historical)
+                              retry_after=now + delay, explicit=explicit, before_activation=historical,
+                              completed=task["completion_on"])
     alerts = [v for v in state.values() if v.get("alert")]
     report["historical"] = sum(bool(v.get("historical")) for v in state.values())
     report["historical_issues"] = sum(v.get("issues", 0) for v in state.values())
     report["alerts"] = len(alerts)
     report["waiting"] = sum("first" in v and not v.get("alert") for v in state.values())
-    report["details"] = [f"{v['label']} · {v['detail']}" for v in alerts[:20]]
+    alerts.sort(key=lambda v: (bool(v.get("incomplete")), metadata_only(v["detail"]), v["seen"]))
+    report["metadata_alerts"] = sum(not v.get("incomplete") and metadata_only(v["detail"]) for v in alerts)
+    report["unconfirmed"] = sum(bool(v.get("incomplete")) for v in alerts)
+    report["video_alerts"] = len(alerts) - report["unconfirmed"] - report["metadata_alerts"]
+    covered = [v for v in state.values() if v.get("covered") and not v.get("incomplete")]
+    report["other_versions"] = sum(sum(v["covered"].values()) for v in covered)
+    report["version_details"] = [
+        v["coverage_label"] + " · " + "、".join(f"{k} {n}" for k, n in v["covered"].items())
+        for v in sorted(covered, key=lambda row: -row["seen"])[:10]]
+    report["details"] = [
+        ("上次记录，待重核 · " if v.get("incomplete") else "") + f"{v['label']} · {v['detail']}"
+        for v in alerts[:20]]
     return state, report, notices
 
 

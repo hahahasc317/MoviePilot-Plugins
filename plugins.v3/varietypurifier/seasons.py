@@ -25,9 +25,11 @@ _PACK = re.compile(
     re.I,
 )
 _MIXED = re.compile(
-    r"(?:正片|完整版|[主正]集|\bmain(?:[._ -]feature)?)\s*(?:[+＋&＆/、和与含及]|附赠)|"
-    r"(?:[+＋&＆/、和与及])\s*(?:正片|完整版|main\b)|"
-    r"(?:不含|不带|没有|無|无|非|去除|without)\s*(?:extra|加[码碼]版|萌娃|[会會][员員])",
+    r"(?:正片|完整版|[主正]集|\bmain(?:[._ -]feature)?)[\s.\[\]【】（）《》_-]*(?:[+＋&＆/、和与與含及]|附[赠贈带帶])|"
+    r"(?:[+＋&＆/、和与與及])[\s.\[\]【】（）《》_-]*(?:正片|完整版|main\b)|"
+    r"(?:不[含带帶]|不包含|没有|沒有|無|无|非|去除|\bwithout|\bno)[\s.:：_【（\[-]*"
+    r"(?:extra|加[码碼]版|萌娃|[会會][员員])|"
+    r"(?<![a-z0-9])extra[ ._-]+(?:sub(?:title)?s?|audio|字幕|音轨|音軌)(?![a-z0-9])",
     re.I,
 )
 _LINK = re.compile(r"https?://\S+|<[^<>]{1,512}>", re.I)
@@ -129,23 +131,65 @@ def period(text):
 def history(path=Path("/config/user.db")):
     """仅打开详情时读取最近成功整理的单集记录。输出中不含文件名和路径。"""
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+        order = ("date DESC,id DESC" if any(row[1] == "date" for row in db.execute(
+            "PRAGMA table_info(transferhistory)")) else "id DESC")
         rows = db.execute("""
             SELECT media_id, seasons, episodes, src, dest FROM transferhistory
             WHERE media_source='themoviedb' AND type='电视剧' AND status=1
               AND COALESCE(episode_group,'')=''
-            ORDER BY id DESC LIMIT 1000
-        """).fetchall()
-    facts = set()
+            ORDER BY """ + order + " LIMIT 1000").fetchall()
+    facts, seen = set(), set()
     for mid, seasons, episodes, src, dest in rows:
         s = re.fullmatch(r"S(\d{1,3})", seasons or "")
         e = re.fullmatch(r"E(\d{1,4})", episodes or "")
         if not (_ID.fullmatch(str(mid)) and s and e and int(s[1]) and int(e[1])):
             continue
+        key = (str(mid), int(s[1]), int(e[1]))
+        if key in seen:
+            continue
+        seen.add(key)
         for name in (src, dest):
             mark = period(Path(name or "").name)
             if mark:
-                facts.add((str(mid), int(s[1]), int(e[1]), mark))
+                facts.add((*key, mark))
     return facts
+
+
+def recent_variants(config, path=Path("/config/user.db")):
+    """只看分季规则范围内最新的单集成功回执。历史命中仅供复核，不写回订阅。"""
+    if not config:
+        return []
+    if not path.is_file() or path.resolve() != path:
+        raise ValueError("整理历史路径不可用")
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=0.2)) as db:
+        rows = db.execute("""
+            SELECT media_id,seasons,episodes,src,category,episode_group,episode_part,episode_offset,
+                   episode_format,episode_detail
+            FROM transferhistory WHERE media_source='themoviedb' AND type='电视剧' AND status=1
+            ORDER BY date DESC,id DESC LIMIT 1000
+        """).fetchall()
+    result, seen = [], set()
+    for mid, season, episode, src, category, *custom in rows:
+        s = re.fullmatch(r"S([0-9]{1,3})", season or "")
+        e = re.fullmatch(r"E([0-9]{1,4})", episode or "")
+        if not s or not e or not int(e[1]):
+            continue
+        key = str(mid), int(s[1])
+        entry = (*key, int(e[1]))
+        if key not in config or entry in seen:
+            continue
+        seen.add(entry)
+        if any(custom) or "综艺" not in (category or ""):
+            continue
+        name = Path(src or "").name
+        if (len(name) > 1024 or _PACK.search(name)
+                or _single(None, None, _SEASON.findall(name), None) != key[1]
+                or _single(None, None, _EPISODE.findall(name), None) != entry[2]):
+            continue
+        marker = variant(name, config[key])
+        if marker:
+            result.append(f"TMDB {key[0]} S{key[1]:02d}E{entry[2]:02d} · {marker}")
+    return result
 
 
 def conflicts(facts):

@@ -87,7 +87,7 @@ class Downloader:
 
     def completed(self):
         return list(self.client.torrents_info(status_filter="completed", sort="completion_on",
-                                              reverse=True, limit=500))
+                                              reverse=True, limit=completion.MAX_COMPLETED))
 
     def files(self, digest):
         try:
@@ -95,6 +95,46 @@ class Downloader:
         except Exception as exc:
             # 列表快照和文件查询之间任务可能已被撤销，只跳过该任务。
             raise RuntimeError("下载任务文件清单不可用") from exc
+
+    def errored(self):
+        return list(self.client.torrents_info(status_filter="errored", limit=101))
+
+
+def source_problems(path):
+    """随日报查询一次下载器异常。仅标出仍关联的订阅源，不将其视为库内缺集。"""
+    from contextlib import closing
+
+    report = {"missing": 0, "error": 0, "details": [], "limited": False}
+    with closing(completion.readonly(path)) as db, Downloader(db) as qb:
+        tasks = qb.errored()
+        report["limited"] = len(tasks) > 100
+        seen = set()
+        for task in tasks[:100]:
+            status = task.get("state")
+            digest = str(task.get("hash") or "").lower()
+            if (status not in ("missingFiles", "error") or not completion.HASH.fullmatch(digest)
+                    or digest in seen or not completion._subscription(db, qb.name, digest)):
+                continue
+            seen.add(digest)
+            row = db.execute("""
+                SELECT h.note,h.seasons,h.episodes FROM downloadtask q
+                JOIN downloadhistory h ON h.id=q.history_id AND h.downloader=q.downloader
+                AND q.download_hash=h.download_hash WHERE q.downloader=? AND q.download_hash=? COLLATE NOCASE
+            """, (qb.name, digest)).fetchone()
+            if not row:
+                continue
+            sid = json.loads(row[0])["subscription_download"]["subscription_id"]
+            if type(sid) is not int or sid <= 0:
+                continue
+            missing = status == "missingFiles"
+            report["missing" if missing else "error"] += 1
+            code = str(row[1] or "") + str(row[2] or "")
+            if not re.fullmatch(r"S[0-9]{1,3}E[0-9]{1,4}(?:-E[0-9]{1,4})?", code):
+                code = ""
+            if len(report["details"]) < 10:
+                reason = "下载源文件缺失" if missing else "下载器报错"
+                report["details"].append(f"订阅 {sid} {code} · {reason}")
+    return report
 
 
 class _Emby(_Client):
@@ -121,11 +161,20 @@ class _Emby(_Client):
     def find(self, row, link):
         entries = self.items()
         if row["type"] == "电视剧":
-            if row["media_source"] != "themoviedb" or not str(row["media_id"]).isdigit():
+            foreign = row["media_source"] in ("mangguo", "tencentvideo")
+            if foreign and row["media_id"]:
+                # 平台编号不能与 TMDB 直接比较。仅对已通过来源、文件编号、链接核验的
+                # 当前路径，用剧集 NFO 的唯一编号和唯一父目录定位 Emby。
+                mid = _nfo(link.parent.parent / "tvshow.nfo", series=True).get("tmdbid")
+            elif row["media_source"] == "themoviedb":
+                mid = str(row["media_id"])
+            else:
+                mid = None
+            if not re.fullmatch("[1-9][0-9]{0,11}", mid or ""):
                 raise ValueError("不支持的媒体标识")
             series = [v for v in entries if v["Type"] == "Series"
-                      and str((v.get("ProviderIds") or {}).get("Tmdb")) == str(row["media_id"])]
-            if len(series) > 1:
+                      and str((v.get("ProviderIds") or {}).get("Tmdb")) == mid]
+            if foreign or len(series) > 1:
                 # 同一剧集分成多个目录时只接受与目标文件严格对应的唯一父目录。
                 series = [v for v in series if v.get("Path") == str(link.parent.parent)]
                 if len(series) != 1:
@@ -139,7 +188,7 @@ class _Emby(_Client):
         return found[0] if found else None
 
 
-def _nfo(path):
+def _nfo(path, series=False):
     if not path.exists():
         return {}
     if path.resolve(strict=True) != path:
@@ -155,6 +204,12 @@ def _nfo(path):
         doc = ET.fromstring(raw.decode("utf8"))
     except ET.ParseError as exc:
         raise ValueError("NFO 格式异常") from exc
+    if series:
+        ids = {(v.text or "").strip() for v in doc if v.tag == "tmdbid" or
+               (v.tag == "uniqueid" and v.get("type", "").lower() == "tmdb")}
+        if doc.tag != "tvshow" or len(ids) != 1:
+            raise ValueError("剧集 NFO 编号不唯一")
+        return {"tmdbid": ids.pop()}
     return {v.tag: (v.text or "").strip() for v in doc
             if v.tag in ("title", "season", "episode", "tmdbid", "plot", "aired")}
 
@@ -222,6 +277,69 @@ def metadata(link, item):
     return ""
 
 
+_EP = re.compile(r"(?i)(?<![a-z0-9])S([0-9]{1,3})[ ._-]*E([0-9]{1,4})(?![0-9])")
+_NOT_SINGLE = re.compile(
+    r"(?i)^[ ._]*(?:(?:[~～+&、至-]|to)[ ._]*E?\d{1,4}(?![0-9p])|E\d|(?:上|中|下)(?:集|篇|部))")
+_BONUS = re.compile(r"(?i)(?<![a-z0-9])(?:extras?|specials?|bonus|sample|trailer|part[ ._-]*\d+)"
+                    r"(?![a-z0-9])|加[码碼]版|花絮|加更|番外|预告|特别篇|纯享|删减版|第\d+期[上中下]")
+
+
+def _episode(name):
+    """只认单个明确 SxxExx。合集目录里的独立正片用文件名判断。"""
+    label = Path(name).name
+    hits = list(_EP.finditer(label))
+    if len(hits) != 1 or _BONUS.search(label):
+        return None
+    hit = hits[0]
+    if _NOT_SINGLE.search(label[hit.end():]) or len(re.findall(r"(?i)E\d{1,4}(?!\d)", label)) != 1:
+        return None
+    season, ep = int(hit[1]), int(hit[2])
+    return (f"S{season:02d}", f"E{ep:02d}") if season and ep else None
+
+
+def _plain(row):
+    return not any(row[k] for k in ("episode_group", "episode_offset", "episode_part",
+                                    "episode_detail", "episode_format"))
+
+
+def _origin_id(db, torrent, downloader, name, original):
+    """缺失回执时必须有当前订阅登记和明确的目标集。有回执时核对其原始身份。"""
+    pair = _episode(name)
+    if not pair or _BONUS.search(name):
+        return None
+    season, episode = pair
+    if original:
+        source = db.execute("""
+            SELECT * FROM transferhistory WHERE id=? AND download_hash=? COLLATE NOCASE
+              AND downloader=? AND type='电视剧' AND media_source='themoviedb'
+              AND seasons=? AND episodes=?
+        """, (original["id"], torrent["hash"], downloader, season, episode)).fetchone()
+        if not source or not _plain(source) or not completion._matches(source["src"], name):
+            return None
+        mid = source["media_id"]
+    else:
+        rows = db.execute("""
+            SELECT d.media_id,d.note FROM downloadtask q
+              JOIN downloadhistory d ON d.id=q.history_id AND d.downloader=q.downloader
+              AND d.download_hash=q.download_hash
+            WHERE q.downloader=? AND q.download_hash=? COLLATE NOCASE
+              AND d.type='电视剧' AND d.media_source='themoviedb'
+              AND d.seasons=? AND coalesce(d.episode_group,'')='' LIMIT 2
+        """, (downloader, torrent["hash"], season)).fetchall()
+        if len(rows) != 1 or not completion._subscription(db, downloader, torrent["hash"]):
+            return None
+        mid, note = rows[0]
+        selection = json.loads(note)["subscription_download"]
+        requested = [selection.get(k) or [] for k in ("initial_episodes", "upgrade_episodes")]
+        if not all(isinstance(x, list) and all(type(n) is int and n > 0 for n in x) for x in requested):
+            return None
+        if int(episode[1:]) not in requested[0] + requested[1]:
+            return None
+    if re.fullmatch("[1-9][0-9]{0,11}", str(mid)):
+        return str(mid), season, episode
+    return None
+
+
 class Verifier:
     def __init__(self, db, path, root):
         self.db = db
@@ -239,6 +357,59 @@ class Verifier:
             self.index.close()
 
     def __call__(self, row, size):
+        return self._verify(row, size, False)
+
+    def alternative(self, torrent, downloader, name, original):
+        """仅归类为同集另有在库版本，绝不替原任务补写成功，也不以资料文件推断视频存在。"""
+        identity = _origin_id(self.db, torrent, downloader, name, original)
+        if not identity:
+            return None
+        rows = self.db.execute("""
+            SELECT * FROM transferhistory WHERE type='电视剧' AND media_source='themoviedb'
+              AND media_id=? AND seasons=? AND episodes=? AND status=1
+            ORDER BY date DESC, id DESC LIMIT 13
+        """, identity).fetchall()
+        if not rows or len(rows) > 12:
+            return None
+        row = rows[0]
+        if (not _plain(row) or not completion.HASH.fullmatch(row["download_hash"] or "")
+                or row["downloader"] != downloader or _BONUS.search(row["src"] or "")
+                or row["download_hash"].lower() == torrent["hash"].lower()
+                or _episode(row["src"] or "") != identity[1:] or _episode(row["dest"] or "") != identity[1:]):
+            return None
+        if original and original["status"]:
+            prior = next((r for r in rows if r["id"] == original["id"]), None)
+            if not prior or not prior["date"] or not row["date"] or row["date"] <= prior["date"]:
+                return None
+        # 多个不同的现用链接无法唯一归属。以当前索引和链接为准，不能只按行号选版本。
+        for other in rows[1:]:
+            if other["dest"] == row["dest"]:
+                continue
+            target = Path(other["dest"] or "")
+            if ".." in target.parts or not target.is_relative_to("/最近接收"):
+                return None
+            old_link = (self.root / target.relative_to("/最近接收")).with_suffix(".strm")
+            if old_link == (self.root / Path(row["dest"]).relative_to("/最近接收")).with_suffix(".strm"):
+                # 容器格式变化时两个目标名可能共用一条 STRM。旧目标仍有索引则保留歧义。
+                if self.index is None:
+                    self.index = completion.readonly(self.path.parent / "plugins/P115StrmHelper/plugin.db")
+                if not self.index.execute("SELECT 1 FROM files WHERE path=? LIMIT 1", (str(target),)).fetchone():
+                    continue
+            if old_link.exists():
+                return None
+        size = (json.loads(row["src_fileitem"] or "{}") or {}).get("size")
+        dest = json.loads(row["dest_fileitem"] or "{}") or {}
+        if (type(size) is not int or size <= 0 or dest.get("size") != size
+                or not re.fullmatch("[1-9][0-9]*", str(dest.get("fileid") or ""))
+                or not row["dest_storage"] or dest.get("storage") != row["dest_storage"]):
+            return None
+        try:
+            issue = self._verify(row, size, True)
+        except completion.ChangedReceipt:
+            return None
+        return issue if not issue or issue.startswith("资料") else None
+
+    def _verify(self, row, size, alternate):
         if not self.address or self.offline:
             raise ValueError("无法核对媒体服务或 115 配置")
         target = Path(row["dest"])
@@ -255,14 +426,14 @@ class Verifier:
                 AND media_id=? AND type=? AND seasons=? AND episodes=? AND dest!=? LIMIT 1
             """, (row["id"], row["media_source"], row["media_id"], row["type"],
                   row["seasons"], row["episodes"], row["dest"])).fetchone()):
-                raise ValueError("同集已有其他版本")
+                raise completion.ChangedReceipt("同集已有其他版本")
             return "115 索引待核"
         fid, indexed_size, code = matches[0]
         receipt = json.loads(row["dest_fileitem"] or "{}")
         if (size != indexed_size or str(fid) != str(receipt.get("fileid"))
                 or receipt.get("path") != str(target)):
             # 后续换版不能归咎于原任务，更不能因旧版不存在而建议重下。
-            raise ValueError("索引或回执已变化")
+            raise completion.ChangedReceipt("索引或回执已变化")
         if not link.is_file():
             return "缺少 STRM"
         token = linkreview._read(link, self.address)[0]
@@ -281,4 +452,14 @@ class Verifier:
             raise ValueError("Emby 查询不完整") from None
         if item is None:
             return "Emby 暂无对应路径"
+        if row["type"] == "电视剧" and row["media_source"] in ("mangguo", "tencentvideo"):
+            pair = _episode(target.name)
+            if (not pair or pair != (row["seasons"], row["episodes"]) or item.get("Type") != "Episode"
+                    or item.get("Path") != str(link) or item.get("ParentIndexNumber") != int(pair[0][1:])
+                    or item.get("IndexNumber") != int(pair[1][1:])):
+                raise ValueError("平台来源季集待核")
+        if alternate and (item.get("Type") != "Episode" or item.get("Path") != str(link)
+                          or item.get("ParentIndexNumber") != int(row["seasons"][1:])
+                          or item.get("IndexNumber") != int(row["episodes"][1:])):
+            return "Emby 季集不一致"
         return metadata(link, item)

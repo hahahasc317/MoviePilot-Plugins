@@ -103,9 +103,13 @@ class Decisions:
 
     def __init__(self):
         self._recent = deque(maxlen=256)
+        self._important = deque(maxlen=16)
+        self._routine = {}
+        self._merged = 0
+        self._submissions = 0
         self._lock = threading.Lock()
 
-    def record(self, sub, message):
+    def record(self, sub, message, routine=False):
         sid = _positive(getattr(sub, "id", None))
         season = _positive(getattr(sub, "season", None))
         line = f"订阅 {sid} S{season:02d} {message}"
@@ -116,8 +120,26 @@ class Decisions:
             if any(item[1] == line for item in self._recent):
                 return
             self._recent.append((now, line))
+            if message.startswith(("疑似同名", "提交复核")):
+                self._important.append((time.strftime("%m-%d %H:%M"), line))
+                self._submissions += int(message.startswith("提交复核"))
+            if routine:
+                # 普通未达标候选仍保留详细页，仅将同一订阅一刻钟内的日志合并。
+                key = (sid, season)
+                if key in self._routine and now - self._routine[key] < 900:
+                    self._merged += 1
+                    return
+                if len(self._routine) >= 512:
+                    self._routine.clear()
+                self._routine[key] = now
         logger.info("码率优选：判定记录 " + line)
 
     def page(self):
         with self._lock:
             return [row[1] for row in list(self._recent)[-10:][::-1]]
+
+    def digest(self):
+        with self._lock:
+            lines = [f"本次加载后合并普通日志 {self._merged} 条，提交复核记录 {self._submissions} 条。"]
+            lines.extend(f"{stamp}　{line}" for stamp, line in reversed(self._important))
+        return "\n".join(lines)
