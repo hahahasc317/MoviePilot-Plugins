@@ -41,7 +41,7 @@ class MPStageFixer(_PluginBase):
         "定时全量扫描并核验整理待复核任务。可选隔离已核实重复的单集 NFO、JPG 和 PNG，支持手动恢复。"
     )
     plugin_icon = ""
-    plugin_version = "1.6.1"
+    plugin_version = "1.6.2"
     plugin_author = "hahahasc317"
     plugin_config_prefix = "mpstagefixer_"
     plugin_order = 15
@@ -372,6 +372,13 @@ class MPStageFixer(_PluginBase):
         content = self._scan_page_content()
         content.extend(self._review_page_content())
         if self._daily_report:
+            from . import daily
+            states = daily.current_sites()
+            if states:
+                content.append({"component": "VAlert", "props": {
+                    "type": "info", "title": "当前站点状态（打开页面时读取）",
+                    "text": "\n".join(states) + "\n重试时间以本机时间显示，实际请求由 MoviePilot 调度。",
+                }})
             last = self.get_data(DAILY_KEY) or {}
             if last.get("summary"):
                 names = last.get("site_names") or {}

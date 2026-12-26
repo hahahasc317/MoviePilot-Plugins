@@ -128,7 +128,44 @@ def paired_events(folder, start, end):
     return dict(events=total, pairs=pairs) if total else None
 
 
-def _budget(db):
+def _cooldown(until, now):
+    if not isinstance(until, str) or len(until) > 48:
+        return ""
+    try:
+        moment = datetime.fromisoformat(until[:-1] + "+00:00" if until.endswith("Z") else until)
+        if moment.timestamp() > now.timestamp():
+            return moment.astimezone().strftime("%m-%d %H:%M:%S")
+    except (OSError, TypeError, ValueError, OverflowError):
+        pass
+    return ""
+
+
+def _deferred(db, now):
+    """只读 MP 的明确暂缓记录。正常成功后的最小请求间隔不算流控。"""
+    result = []
+    try:
+        rows = db.execute("""
+            SELECT b.site_id,b.last_error,b.next_allowed_at
+            FROM subscriptionsitebudget b JOIN site s ON s.id=b.site_id
+            WHERE s.is_active=1 AND b.last_outcome='deferred'
+              AND coalesce(b.consecutive_failures,0)<2
+            ORDER BY b.site_id
+        """)
+        for number, err, until in rows:
+            cooldown = _cooldown(until, now)
+            if type(number) is not int or number <= 0 or not cooldown:
+                continue
+            label = "触发流控" if re.search(r"流控|频繁|限流|\b429\b", str(err or "")[:512]) else "暂缓访问"
+            result.append([number, label, cooldown])
+            if len(result) >= 10:
+                break
+    except sqlite3.Error:
+        # 旧版宿主可能没有 last_outcome，保留原有连续失败统计。
+        return []
+    return result
+
+
+def _budget(db, now):
     try:
         rows = db.execute("""
             SELECT b.site_id,b.consecutive_failures,b.last_error,b.next_allowed_at
@@ -141,18 +178,11 @@ def _budget(db):
             detail = str(err or "").lower()
             hint = "搜索失败"
             for rule, label in [(r"登录|权限|认证|401|403", "登录或权限提示"),
-                                (r"频繁|限流|429", "限流"), (r"超时|timeout", "超时")]:
+                                (r"频繁|限流|流控|429", "限流"), (r"超时|timeout", "超时")]:
                 if re.search(rule, detail):
                     hint = label
                     break
-            cooldown = ""
-            try:
-                moment = datetime.fromisoformat(until)
-                if moment.timestamp() > time.time():
-                    cooldown = moment.astimezone().strftime("%m-%d %H:%M")
-            except (TypeError, ValueError, OverflowError):
-                pass
-            result.append([int(number), int(count), hint, cooldown])
+            result.append([int(number), int(count), hint, _cooldown(until, now)])
         return result
     except sqlite3.Error:
         return None
@@ -170,6 +200,33 @@ def _site_labels(db, numbers):
     except sqlite3.Error:
         pass
     return result
+
+
+def current_sites(path=Path("/config/user.db"), now=None):
+    """详情页只查本地站点状态，不读日志、不连接站点、不改变重试时间。"""
+    try:
+        if not path.is_file() or path.resolve() != path:
+            return []
+        now = now or datetime.now()
+        begin = time.monotonic()
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.1)) as db:
+            db.set_progress_handler(lambda: int(time.monotonic()-begin > .2), 1000)
+            db.execute("BEGIN")
+            failures = _budget(db, now) or []
+            deferred = _deferred(db, now)
+            if not failures and not deferred:
+                return []
+            names = _site_labels(db, {r[0] for r in failures + deferred})
+        lines = []
+        for number, count, hint, until in failures:
+            label = names.get(str(number)) or f"站点 {number}"
+            lines.append(f"{label} · 连续失败 {count} 次，{hint}" + (f"，最早可重试 {until}" if until else ""))
+        for number, hint, until in deferred:
+            label = names.get(str(number)) or f"站点 {number}"
+            lines.append(f"{label} · {hint}，最早可重试 {until}")
+        return lines
+    except (sqlite3.Error, OSError, ValueError, TypeError, RuntimeError, OverflowError):
+        return []
 
 
 def collect(path: Path, now=None):
@@ -202,20 +259,22 @@ def collect(path: Path, now=None):
             ) SELECT coalesce(sum(seq>1),0),coalesce(sum(episodes=prior),0),coalesce(sum(episodes!=prior),0)
               FROM numbered WHERE date>=?
         """, ((end-timedelta(days=7)).strftime(STAMP), window[1], window[0])).fetchone()
-        budgets = _budget(db)
+        budgets = _budget(db, end)
+        deferred = _deferred(db, end)
+        affected = {r[0] for r in (budgets or []) + deferred}
         hosts = {}
         for number, url in db.execute("SELECT id,rss FROM site WHERE is_active=1"):
             host = _host(url)
             if host:
                 hosts[host] = None if host in hosts else number
-        labels = _site_labels(db, {r[0] for r in budgets or []} | set(hosts.values()))
+        labels = _site_labels(db, affected | set(hosts.values()))
     latency = int((time.monotonic()-begin)*1000)
     errors, rss, covered = logs(path.parent/"logs", *window, hosts)
     return dict(time=window[1], downloads=downloads, subscriptions=subs, repeated=repeated,
                 same_as_last=same_as_last, changed=changed,
                 transfers=transfers, success=success, database=path.stat().st_size, query_ms=latency,
-                budget=budgets, generation=paired_events(path.parent/"logs"/"plugins", *window),
-                site_names={str(k): labels[str(k)] for k in set(rss) | {r[0] for r in budgets or []}
+                budget=budgets, deferred_sites=deferred, generation=paired_events(path.parent/"logs"/"plugins", *window),
+                site_names={str(k): labels[str(k)] for k in set(rss) | affected
                             if str(k) in labels}, errors=errors, rss=rss, covered=covered)
 
 
@@ -270,6 +329,8 @@ def summary(data, old, sweep, completion):
         lines.append("未读取到站点退避状态")
     for number, count, hint, until in data["budget"] or []:
         lines.append(f"站点 {number} 连续失败 {count} 次，{hint}" + (f"，等待至 {until}" if until else ""))
+    for number, hint, until in data.get("deferred_sites") or []:
+        lines.append(f"站点 {number} {hint}，最早可重试 {until}")
     growth = (f"，较上次 {(data['database']-old['database'])/1048576:+.1f} MiB"
               if old.get("database") else "")
     lines.append(f"主库 {data['database']/1048576:.1f} MiB{growth}，本次汇总查询 {data['query_ms']} ms")

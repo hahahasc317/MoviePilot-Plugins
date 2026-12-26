@@ -1,5 +1,5 @@
 """使用合成数据检查日报口径、隐私边界与调度。"""
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 from pathlib import Path
@@ -137,6 +137,81 @@ class DailyTests(unittest.TestCase):
         report = daily.collect(self.path, self.now)
         self.assertEqual(report["generation"], {"events": 4, "pairs": 1})
         self.assertNotIn("private", str(report))
+
+    def site_rows(self):
+        future = self.now + timedelta(minutes=17, seconds=9)
+        stamp = future.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        with sqlite3.connect(self.path) as db:
+            db.execute("ALTER TABLE site ADD COLUMN name")
+            db.execute("ALTER TABLE subscriptionsitebudget ADD COLUMN last_outcome")
+            db.execute("UPDATE site SET name='原站'")
+            db.execute("UPDATE subscriptionsitebudget SET next_allowed_at=?,last_outcome='deferred'", (stamp,))
+            for number, name, active, status, until in (
+                (9, "流控示例", 1, "deferred", stamp),
+                (10, "正常访问", 1, "success", stamp),
+                (11, "已过期", 1, "deferred", self.now.isoformat()),
+                (12, "已关闭", 0, "deferred", stamp),
+                (13, "时间无效", 1, "deferred", "invalid"),
+                (14, "http://test.invalid/private", 1, "deferred", future.isoformat()),
+            ):
+                db.execute("INSERT INTO site VALUES (?,NULL,?,?)", (number, active, name))
+                detail = "触发流控规则 secret" if number == 9 else "private"
+                db.execute("INSERT INTO subscriptionsitebudget VALUES (?,0,?,?,?)", (number, detail, until, status))
+        db.close()
+        return future
+
+    def test_live_waiting_sites_rechecked_on_open_and_never_requested(self):
+        future = self.site_rows()
+        with patch.object(daily, "logs", side_effect=AssertionError("no log scans on page")):
+            lines = daily.current_sites(self.path, self.now)
+            self.assertEqual(len(lines), 3)
+            self.assertIn("原站 · 连续失败 11 次", lines[0])
+            self.assertEqual(lines[1], "流控示例 · 触发流控，最早可重试 01-20 21:17:09")
+            self.assertEqual(lines[2], "站点 14 · 暂缓访问，最早可重试 01-20 21:17:09")
+            self.assertNotIn("secret", str(lines))
+            self.assertNotIn("private", str(lines))
+            self.assertEqual(daily.current_sites(self.path, future), ["原站 · 连续失败 11 次，登录或权限提示"])
+
+    def test_deferred_sites_do_not_count_as_failures_or_disclose_names(self):
+        self.site_rows()
+        info = daily.collect(self.path, self.now)
+        self.assertEqual([r[0] for r in info["deferred_sites"]], [9, 14])
+        self.assertEqual(len(info["budget"]), 1)
+        self.assertEqual(info["site_names"], {"8": "原站", "9": "流控示例"})
+        body = daily.summary(info, {}, {}, {})
+        self.assertIn("站点 9 触发流控，最早可重试 01-20 21:17:09", body)
+        self.assertNotIn("站点 9 连续失败", body)
+        self.assertNotIn("流控示例", body)
+        self.assertNotIn("private", str(info))
+        self.assertNotIn("secret", str(info))
+
+    def test_readonly_status_rejects_missing_and_linked_database(self):
+        other = self.path.with_name("other.db")
+        self.assertEqual(daily.current_sites(other), [])
+        self.assertFalse(other.exists())
+        other.symlink_to(self.path)
+        self.assertEqual(daily.current_sites(other), [])
+        self.assertEqual(daily.current_sites(self.path, self.now), ["站点 8 · 连续失败 11 次，登录或权限提示"])
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TABLE subscriptionsitebudget")
+        db.close()
+        self.assertEqual(daily.current_sites(self.path, self.now), [])
+
+    def test_site_panel_switch_and_empty_result(self):
+        module = load_plugin()
+        module.daily = daily
+        plugin = module.MPStageFixer()
+        plugin.get_data = Mock(return_value={})
+        plugin._scan_page_content = lambda: []
+        plugin._review_page_content = lambda: []
+        with patch.dict(sys.modules, {"mpstagefixer": module}), patch.object(
+                daily, "current_sites", return_value=["示例站 · 触发流控"]) as current:
+            plugin.get_page()
+            current.assert_not_called()
+            plugin._daily_report = True
+            self.assertIn("示例站 · 触发流控", str(plugin.get_page()))
+            current.return_value = []
+            self.assertNotIn("当前站点状态", str(plugin.get_page()))
 
     def test_notification_once_and_switches(self):
         module = load_plugin()
