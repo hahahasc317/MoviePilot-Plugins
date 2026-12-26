@@ -194,6 +194,52 @@ class DuplicateAudit(unittest.TestCase):
         self.items[0].progress = .25
         self.assertFalse(self.found())
 
+    def test_compact_speed_with_both_completed_and_downloading_items(self):
+        self.task.state = "downloading"
+        self.items[0].progress = .3
+        for speed in ["1.0B", "1023.0B", "1.0K", "51.25M", "1.32G", "1.0T", 1, .2]:
+            with self.subTest(speed=speed):
+                self.task.dlspeed = speed
+                self.assertEqual(self.found(), {5, 8})
+        self.items[0].progress = 0
+        self.assertEqual(self.found(), {8})
+
+    def test_zero_speed_does_not_hide_completed_files_or_cancel_a_submission(self):
+        self.task.state, self.task.dlspeed = "downloading", "0.0B"
+        self.items[0].progress = .5
+        self.assertEqual(self.found(), {8})
+        data = self.event_data()
+        message = duplicates.submitted(self.probe, data, self.fx.root)[1]
+        self.assertIn("部分重合 1/2 集", message)
+        self.assertIn("任务当前零速且未完成 1 集", message)
+        self.assertFalse(data.cancel)
+        self.assertEqual(data.episodes, {5, 8})
+        self.t.info_hash = self.fx.digest
+        self.items[1].progress = .3
+        self.plugin._skip_verified_duplicates = True
+        self.assertEqual(self.wash(), [5, 8])
+        self.assertIn("任务当前零速且未完成 2 集", str(self.audit.page()))
+
+    def test_unknown_speeds_never_promote_unfinished_files(self):
+        self.task.state = "downloading"
+        self.items[0].progress = .5
+        for speed in ["", " ", "2", "1.2 MB/s", "2.0B\n", "1.0B unexpected", "1e3K", "-3B",
+                      "1"*1000+"K", "NaN", float("inf"), float("nan"), True, -2, None]:
+            with self.subTest(speed=speed):
+                self.task.dlspeed = speed
+                self.assertIsNone(duplicates._moving(speed))
+                self.assertEqual(self.found(), {8})
+        del self.task.dlspeed
+        self.assertEqual(self.found(), {8})
+
+    def test_compact_speed_never_overrides_pause_or_unselected_priority(self):
+        self.task.state, self.task.dlspeed = "paused", "3.0M"
+        self.items[0].progress = self.items[1].progress = .25
+        self.assertFalse(self.found())
+        self.task.state = "downloading"
+        self.items[0].priority = 0
+        self.assertEqual(self.found(), {8})
+
     def test_mixed_pack_preserves_new_missing_episode_and_unselected_file(self):
         self.plugin._skip_verified_duplicates = True
         self.sub.episode_priority.pop("3")

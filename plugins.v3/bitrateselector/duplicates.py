@@ -3,6 +3,7 @@
 from collections import defaultdict, deque
 from contextlib import closing
 import json
+import math
 from pathlib import Path
 import re
 import threading
@@ -144,6 +145,19 @@ def _history(db, sub, context, mid, season, resolved=None):
     return key.lower(), downloader, _episodes(episodes), source
 
 
+def _moving(speed):
+    """任务是否有实时下载速度。区分零速与没有可信速度信息。"""
+    # MoviePilot V3 的 DownloaderTorrent.dlspeed 是紧凑的容量文本，
+    # 旧接口可能直接给出数字。只需判断是否大于零，无需猜测单位或换算。
+    if type(speed) is str:
+        if not re.fullmatch(r"(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,2})?[BKMGT]", speed):
+            return None
+        speed = float(speed[:-1])
+    if type(speed) not in (int, float) or speed < 0 or (type(speed) is float and not math.isfinite(speed)):
+        return None
+    return speed > 0
+
+
 def _selected(files, episodes, season):
     """同一集出现多个版本、未选、仅附带花絮或覆盖范围不明确时均保留。"""
     matches = defaultdict(list)
@@ -239,18 +253,24 @@ def check(probe, sub, context, episodes, root, *, resolved=None):
             return set(), "选集未匹配"
         active = set()
         complete = {}
+        stopped = 0
+        state = getattr(task.state, "value", task.state)
+        moving = _moving(getattr(task, "dlspeed", None)) if state == "downloading" else None
         for ep, item in selected.items():
             if type(item.progress) not in (float, int):
                 continue
-            state = getattr(task.state, "value", task.state)
             if item.progress == 1 and state in ("completed", "downloading"):
                 complete[ep] = item
-            elif 0 < item.progress < 1 and state == "downloading" and task.dlspeed > 0:
-                active.add(ep)
+            elif 0 < item.progress < 1 and state == "downloading":
+                if moving:
+                    active.add(ep)
+                elif moving is False:
+                    stopped += 1
         imported = _imported(complete, Path(root), mid, season, digest, downloader)
         message = (f"{source}，下载中 {len(active)} 集，已入库 {len(imported)} 集，"
                    f"完成但当前入库版本未核实 {len(complete) - len(imported)} 集，"
-                   f"暂停或状态未核实 {len(selected) - len(complete) - len(active)} 集")
+                   f"任务当前零速且未完成 {stopped} 集，"
+                   f"暂停或状态未核实 {len(selected) - len(complete) - len(active) - stopped} 集")
         return (set() if source == "仅同站同标题" else active | imported), message
     except Exception:
         # 插件接口、下载器和 SQLite 任一不可用时，绝不能连带影响原有洗版与补集判定。
