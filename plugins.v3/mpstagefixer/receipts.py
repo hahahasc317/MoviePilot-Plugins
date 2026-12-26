@@ -147,7 +147,7 @@ class _Emby(_Client):
     def items(self, parent=None):
         if parent not in self.cache:
             if len(self.cache) >= 12:
-                raise ValueError("本轮媒体服务查询已达上限")
+                raise completion.ReviewLimit("本轮媒体服务查询已达上限")
             params = {"ParentId": parent, "IncludeItemTypes": "Episode"} if parent else {
                 "IncludeItemTypes": "Series,Movie"}
             result = self.call("Items", **params, Recursive="true", Fields="Path,ProviderIds",

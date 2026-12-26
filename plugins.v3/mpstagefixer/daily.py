@@ -71,6 +71,12 @@ def logs(folder, start, end, hosts):
                     totals["limited"] += 1
                 elif "qbittorrent.py" in body and "添加种子出错" in body:
                     totals["add_error"] += 1
+                    # 仅单列客户端明确返回的 Conflict，保留所有添加报错的总数。
+                    # 不能根据标题、同秒事件或 HTTP 状态猜测是否已经重下。
+                    reason = body.split("添加种子出错", 1)[1]
+                    if len(line) <= match.end() + 4096 and re.fullmatch(
+                            r"\s*[:：]\s*Conflict\s*", reason, re.I):
+                        totals["add_conflict"] += 1
         if not remaining or (oldest and oldest <= start):
             break
     return dict(totals), dict(rss), bool(oldest and oldest <= start)
@@ -181,17 +187,21 @@ def collect(path: Path, now=None):
             FROM transferhistory WHERE date>=? AND date<?""", window).fetchone()
         subs = db.execute("SELECT count(*) FROM subscribe").fetchone()[0]
         # 同一订阅、同一下载器、同一哈希与相同集号仍可能是必要的重试。
-        repeated = db.execute("""
+        repeated, same_as_last, changed = db.execute("""
             WITH recent AS (
-              SELECT downloader,download_hash,media_source,media_id,seasons,episodes,date,id,
+              SELECT downloader,lower(download_hash) AS digest,media_source,media_id,seasons,episodes,date,id,
                      CASE WHEN json_valid(note) THEN json_extract(note,'$.subscription_download.subscription_id') END sid
-              FROM downloadhistory WHERE date>=? AND date<? AND length(download_hash)=40 AND episodes<>''
+              FROM downloadhistory WHERE date>=? AND date<? AND length(download_hash)=40
+                AND lower(download_hash) NOT GLOB '*[^a-f0-9]*' AND episodes<>''
             ), numbered AS (
-              SELECT date,row_number() OVER (
-                PARTITION BY sid,downloader,download_hash,media_source,media_id,seasons,episodes
-                ORDER BY date,id) AS seq FROM recent WHERE sid IS NOT NULL
-            ) SELECT count(*) FROM numbered WHERE seq>1 AND date>=?
-        """, ((end-timedelta(days=7)).strftime(STAMP), window[1], window[0])).fetchone()[0]
+              SELECT date,episodes,row_number() OVER (
+                PARTITION BY sid,downloader,digest,media_source,media_id,seasons,episodes ORDER BY date,id
+              ) AS seq, lag(episodes) OVER (
+                PARTITION BY sid,downloader,digest,media_source,media_id,seasons ORDER BY date,id
+              ) AS prior FROM recent WHERE typeof(sid)='integer' AND sid>0
+            ) SELECT coalesce(sum(seq>1),0),coalesce(sum(episodes=prior),0),coalesce(sum(episodes!=prior),0)
+              FROM numbered WHERE date>=?
+        """, ((end-timedelta(days=7)).strftime(STAMP), window[1], window[0])).fetchone()
         budgets = _budget(db)
         hosts = {}
         for number, url in db.execute("SELECT id,rss FROM site WHERE is_active=1"):
@@ -202,6 +212,7 @@ def collect(path: Path, now=None):
     latency = int((time.monotonic()-begin)*1000)
     errors, rss, covered = logs(path.parent/"logs", *window, hosts)
     return dict(time=window[1], downloads=downloads, subscriptions=subs, repeated=repeated,
+                same_as_last=same_as_last, changed=changed,
                 transfers=transfers, success=success, database=path.stat().st_size, query_ms=latency,
                 budget=budgets, generation=paired_events(path.parent/"logs"/"plugins", *window),
                 site_names={str(k): labels[str(k)] for k in set(rss) | {r[0] for r in budgets or []}
@@ -214,6 +225,9 @@ def summary(data, old, sweep, completion):
         f"下载登记 {data['downloads']}，其中近 7 天同任务同集再次登记 {data['repeated']}（含重试）",
         f"整理成功 {data['success']} / {data['transfers']} 次",
     ]
+    if data.get("same_as_last") or data.get("changed"):
+        lines.insert(2, f"与同一订阅任务上次登记相比，集号相同 {data['same_as_last']} 次，"
+                     f"集号有变化 {data['changed']} 次。登记次数不代表重复下载次数。")
     if completion:
         lines.append(f"入库对账 {completion.get('time', '')}，待复查 {completion.get('waiting', 0)}，"
                      f"未解除提醒 {completion.get('alerts', 0)}，本轮证据不足 {completion.get('incomplete', 0)}")
@@ -243,8 +257,13 @@ def summary(data, old, sweep, completion):
                          f"其他错误 {issues['error']} 个。源文件缺失不等于媒体库缺集。")
     errors = data["errors"]
     scope = "日志" if data["covered"] else "可见日志（覆盖不足 24 小时）"
-    lines.append(f"{scope}中 RSS 请求异常 {errors.get('rss', 0)}，提交限流 {errors.get('limited', 0)}，"
-                 f"qB 添加错误 {errors.get('add_error', 0)} 次")
+    lines.append(f"{scope}中 RSS 请求异常 {errors.get('rss', 0)} 次，提交限流 {errors.get('limited', 0)} 次")
+    conflicts = errors.get("add_conflict", 0)
+    if conflicts:
+        lines.append(f"qB 添加返回 Conflict {conflicts} 次，其他添加错误 {errors['add_error'] - conflicts} 次。"
+                     "冲突可能来自已有任务或整包补选，需结合实际选集核对。")
+    else:
+        lines.append(f"qB 添加错误 {errors.get('add_error', 0)} 次")
     if data["rss"]:
         lines.append("RSS 异常分布 " + "、".join(f"站点 {int(i)} 有 {n} 次" for i,n in data["rss"].items()))
     if data["budget"] is None:

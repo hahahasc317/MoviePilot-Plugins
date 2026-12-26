@@ -41,7 +41,7 @@ class MPStageFixer(_PluginBase):
         "定时全量扫描并核验整理待复核任务。可选隔离已核实重复的单集 NFO、JPG 和 PNG，支持手动恢复。"
     )
     plugin_icon = ""
-    plugin_version = "1.6.0"
+    plugin_version = "1.6.1"
     plugin_author = "hahahasc317"
     plugin_config_prefix = "mpstagefixer_"
     plugin_order = 15
@@ -586,6 +586,8 @@ class MPStageFixer(_PluginBase):
             lines.append(f"同集另有在库版本 {report['other_versions']} 个文件。"
                          f"本轮转入其他版本记录 {report['reclassified']} 个任务，"
                          f"退出观察 {report['retired']} 个任务，均不计为原任务成功。")
+        if report.get("budget_deferred"):
+            lines.append(f"本轮已达 Emby 查询上限，排队中有 {report['budget_deferred']} 个任务顺延。")
         lines.extend(report.get("details", [])[:10])
         if report.get("version_details"):
             lines.append("同集另有版本，原任务情况如下")

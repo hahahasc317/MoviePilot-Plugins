@@ -49,8 +49,36 @@ class DailyTests(unittest.TestCase):
     def test_retries_not_new_selections(self):
         info = daily.collect(self.path, self.now)
         self.assertEqual((info["downloads"], info["repeated"]), (4, 1))
+        self.assertEqual((info["same_as_last"], info["changed"]), (1, 1))
         self.assertEqual((info["success"], info["transfers"]), (1, 2))
         self.assertEqual(info["budget"], [[8, 11, "登录或权限提示", ""]])
+        self.assertNotIn("secret", str(info))
+
+    def test_distinguish_previous_selection_from_earlier_retry(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute("INSERT INTO downloadhistory SELECT 7,downloader,upper(download_hash),"
+                       "media_source,media_id,seasons,episodes,date,note FROM downloadhistory WHERE id=1")
+            db.execute("INSERT INTO downloadhistory SELECT 8,downloader,download_hash,"
+                       "media_source,media_id,'S02',episodes,date,note FROM downloadhistory WHERE id=1")
+        db.close()
+        info = daily.collect(self.path, self.now)
+        self.assertEqual((info["repeated"], info["same_as_last"], info["changed"]), (2, 1, 2))
+        self.assertIn("集号有变化 2 次", daily.summary(info, {}, {}, {}))
+        self.assertEqual(daily.collect(self.path, datetime(2025, 2, 20))["changed"], 0)
+
+    def test_conflict_is_explicit_and_never_prints_error_details(self):
+        (self.folder / "moviepilot.log").write_text(
+            "【ERROR】2025-01-20 15:00:01 qbittorrent.py 添加种子出错：Conflict\n"
+            "【ERROR】2025-01-20 15:00:02 qbittorrent.py 添加种子出错: conflict  \n"
+            "【ERROR】2025-01-20 15:00:03 qbittorrent.py 添加种子出错：Conflict.2025.secret\n"
+            "【ERROR】2025-01-20 15:00:04 qbittorrent.py 添加种子出错：409\n"
+            "【ERROR】2025-01-20 15:00:05 qbittorrent.py 添加种子出错：Conflict" + " "*4096 + "secret\n",
+            encoding="utf8")
+        info = daily.collect(self.path, self.now)
+        self.assertEqual(info["errors"], {"add_error": 5, "add_conflict": 2})
+        output = daily.summary(info, {}, {}, {})
+        self.assertIn("Conflict 2 次，其他添加错误 3 次", output)
+        self.assertNotIn("secret", output)
         self.assertNotIn("secret", str(info))
 
     def test_incomplete_window_and_no_leaks(self):

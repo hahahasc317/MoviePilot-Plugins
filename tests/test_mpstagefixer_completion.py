@@ -91,6 +91,55 @@ class CompletionTest(unittest.TestCase):
         self.assertEqual(self.check(2700)[0]["incomplete"], 1)
         self.assertEqual(self.verify.call_count, 3)
 
+    def test_emby_budget_reuses_cached_parent(self):
+        client = object.__new__(self.r._Emby)
+        client.cache = {i: [i] for i in range(12)}
+        self.assertEqual(client.items(11), [11])
+        with self.assertRaises(self.c.ReviewLimit):
+            client.items(12)
+
+    def test_budget_preserves_alert_and_does_not_back_off(self):
+        self.check()
+        self.assertEqual(self.check(1800)[0]["alerts"], 1)
+        self.transfer(FILES[0]["name"])
+        self.transfer(FILES[1]["name"])
+        self.verify.side_effect = self.c.ReviewLimit("full")
+        report, notices = self.check(2700)
+        self.assertEqual((report["budget_deferred"], report["pending"], report["alerts"]), (1, 1, 1))
+        self.assertEqual((report["incomplete"], report["unconfirmed"], notices), (0, 0, []))
+        old = next(iter(self.state.values()))
+        self.assertNotIn("failures", old)
+        self.assertNotIn("retry_after", old)
+        self.verify.side_effect = None
+        self.assertEqual(self.check(3600)[0]["cleared"], 1)
+
+    def test_single_large_task_does_not_starve_other_tasks(self):
+        self.transfer(FILES[0]["name"])
+        self.verify.side_effect = self.c.ReviewLimit("full")
+        hashes = [f"{i:040x}" for i in range(1, self.c.MAX_TASKS + 2)]
+        self.qb.completed.return_value.extend(dict(TASK, hash=h) for h in hashes)
+        with patch.object(self.c, "_subscription", return_value=True):
+            first, _ = self.check()
+            self.assertEqual(first["pending"], len(hashes) + 1)
+            self.assertEqual(first["budget_deferred"], self.c.MAX_TASKS)
+            self.qb.files.reset_mock()
+            second, _ = self.check(900)
+            self.assertEqual(self.qb.files.call_args_list[0].args, (hashes[0],))
+            self.assertEqual((second["checked"], second["pending"]), (self.c.MAX_TASKS, 2))
+
+    def test_partial_round_prioritises_unchecked_task(self):
+        self.transfer(FILES[0]["name"])
+        self.verify.side_effect = self.c.ReviewLimit("full")
+        self.qb.completed.return_value.insert(0, dict(TASK, hash="b" * 40))
+        self.manual.add("b" * 40)
+        first, _ = self.check()
+        self.assertEqual((first["checked"], first["budget_deferred"], first["pending"]), (1, 1, 1))
+        self.assertNotIn(self.c._key(TASK), self.state)
+        self.qb.files.reset_mock()
+        self.verify.side_effect = None
+        self.check(900)
+        self.assertEqual(self.qb.files.call_args_list[0].args, (TASK["hash"],))
+
     def test_series_alias_uses_only_exact_parent(self):
         client = object.__new__(self.r._Emby)
         link = Path("/media/example/Season 1/test.strm")

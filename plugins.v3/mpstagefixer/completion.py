@@ -25,6 +25,10 @@ class ChangedReceipt(ValueError):
     """原版本的索引已变化，需要独立核实当前版本。"""
 
 
+class ReviewLimit(ValueError):
+    """本轮只读查询已达上限，留到下轮，不记作任务失败。"""
+
+
 class Findings(Counter):
     """区分原任务入库、另有在库版本和仍有问题的文件。"""
 
@@ -229,7 +233,7 @@ def collect(db, qb, verify, previous, manual, now, started=0):
     tasks.sort(key=lambda t: (not t[2] and t[1]["completion_on"] < started,
                               state.get(t[0], {}).get("seen", 0)))
     report["pending"] = max(0, len(tasks) - MAX_TASKS)
-    for key, task, explicit in tasks[:MAX_TASKS]:
+    for pos, (key, task, explicit) in enumerate(tasks[:MAX_TASKS]):
         old = state.get(key, {})
         try:
             files = selected(qb.files(task["hash"]))
@@ -267,6 +271,14 @@ def collect(db, qb, verify, previous, manual, now, started=0):
                 kind = "资料" if metadata_only(new["detail"]) else "入库"
                 notices.append(f"【{kind}】{new['label']} · {new['detail']}")
             state[key] = new
+        except ReviewLimit:
+            # 已核过的任务会因 seen 排在后面。未轮到的任务保留原状态与原优先级。
+            if not pos:
+                # 单个跨剧合集就耗尽预算时，也要让下一项有机会排到队首。
+                state[key] = dict(old, seen=now, completed=task["completion_on"])
+            report["pending"] = len(tasks) - pos
+            report["budget_deferred"] = min(len(tasks), MAX_TASKS) - pos
+            break
         except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, RuntimeError):
             # 接口不支持、文件被更换或证据缺失，不宣称成功、失效或已恢复。
             report["incomplete"] += 1
